@@ -22,10 +22,12 @@
 // generates matching temporaries, so allow the lint crate-wide.
 #![allow(non_snake_case)]
 
+use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Once};
 
+use log::{Level, LevelFilter, Metadata, Record};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rfd::FileDialog;
@@ -144,11 +146,14 @@ fn build_config(
 // ---------------------------------------------------------- dialog runner --
 
 /// Dedicated tokio runtime: the blocking `rfd` call runs on its blocking pool
-/// (`spawn_blocking`), never on the JS thread.
+/// (`spawn_blocking`), never on the JS thread. IO + time drivers must be
+/// enabled: the xdg-portal backend (zbus) creates tokio sockets inside
+/// `RUNTIME.enter()` and panics without them.
 static RUNTIME: LazyLock<TokioRuntime> = LazyLock::new(|| {
     TokioBuilder::new_multi_thread()
         .worker_threads(1)
         .thread_name("nfd")
+        .enable_all()
         .build()
         .expect("nfd: failed to build the tokio runtime")
 });
@@ -175,22 +180,93 @@ fn build_dialog(kind: Kind, cfg: &Config) -> Option<Vec<PathBuf>> {
     }
 }
 
+// Captures `rfd`'s `log` output per thread. `rfd` reports backend failures
+// (e.g. no xdg-desktop-portal and no zenity on Linux) only through `log`
+// and then returns `None` — indistinguishable from a user cancel. With the
+// capture, a `None` that carries error logs becomes a rejected promise with
+// the real reason instead of a silent `null`.
+thread_local! {
+    static CAPTURE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CaptureLogger;
+
+impl log::Log for CaptureLogger {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        metadata.level() <= Level::Warn
+    }
+
+    fn log(&self, record: &Record) {
+        if self.enabled(record.metadata()) {
+            CAPTURE.with(|buf| {
+                let mut buf = buf.borrow_mut();
+                if buf.len() < 32 {
+                    buf.push(format!("[{}] {}", record.level(), record.args()));
+                }
+            });
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: CaptureLogger = CaptureLogger;
+
+fn install_capture_logger() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // If the host application already installed a `log` logger, rfd's
+        // messages go there and the capture stays empty — failures then
+        // surface as `null`, as before.
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(LevelFilter::Trace);
+    });
+}
+
+/// Extracts the panic message from `catch_unwind`'s payload.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 /// Runs the dialog and converts the outcome to path strings. `Ok(None)` means
 /// the user cancelled. A panic inside `rfd` is never allowed to cross the
-/// N-API boundary (it would abort the process): it becomes an `Err`.
+/// N-API boundary (it would abort the process): it becomes an `Err` that
+/// carries the panic message.
 fn run_dialog(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
+    install_capture_logger();
+    CAPTURE.with(|buf| buf.borrow_mut().clear());
     let paths = catch_unwind(AssertUnwindSafe(|| build_dialog(kind, &cfg)));
+    let captured = CAPTURE.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
     match paths {
-        Ok(paths) => Ok(paths.map(|paths| {
+        Ok(Some(paths)) => Ok(Some(
             paths
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
-                .collect()
-        })),
-        Err(_) => Err(napi::Error::from_reason(
-            "nfd: the native dialog panicked — on macOS dialogs must run on \
-             the main JS thread (worker threads are not supported)",
+                .collect(),
         )),
+        // Cancelled by the user: no error logs — `null`.
+        Ok(None) if captured.is_empty() => Ok(None),
+        // The dialog could not be shown: surface why instead of a `null`
+        // that looks like a cancel.
+        Ok(None) => Err(napi::Error::from_reason(format!(
+            "nfd: the native dialog failed: {}",
+            captured.join("; ")
+        ))),
+        Err(payload) => Err(napi::Error::from_reason(format!(
+            "nfd: the native dialog panicked: {}{}",
+            panic_message(payload),
+            if captured.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", captured.join("; "))
+            }
+        ))),
     }
 }
 
@@ -333,5 +409,30 @@ fn config_from(options: Option<DialogOptions>) -> Result<Config> {
     match options {
         Some(o) => build_config(o.title, o.defaultPath, None, o.filters),
         None => build_config(None, None, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The runtime must have its IO driver enabled: zbus (the xdg-portal
+    /// backend) creates tokio sockets inside `RUNTIME.enter()` and panics
+    /// with "A Tokio 1.x context was found, but IO is disabled" when the
+    /// driver is missing — the dialog then fails on every Linux machine.
+    #[test]
+    fn runtime_io_driver_enabled() {
+        let probe = std::panic::catch_unwind(|| {
+            RUNTIME.block_on(async {
+                // Binding a listener registers it with the reactor, so this
+                // panics when the IO driver is missing; connecting to port 0
+                // fails first and would not.
+                let _ = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+            })
+        });
+        assert!(
+            probe.is_ok(),
+            "tokio runtime must have its IO driver enabled (enable_all/net)"
+        );
     }
 }

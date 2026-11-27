@@ -1,6 +1,6 @@
 [package]
 name = "nfd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 description = "Native file dialogs (open / save / folder) for Node.js and Bun via napi-rs + rfd"
@@ -12,11 +12,15 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { version = "3.16.2", features = ["napi8"] }
 napi-derive = "3.7.1"
+log = "0.4"
 # xdg-portal (pure Rust D-Bus) instead of gtk3: prebuilt binaries then have no
 # GTK system dependency; zenity is rfd's runtime fallback where no portal
 # exists. tokio flavor so ashpd/zbus share this addon's runtime.
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+# `net`/`time`/`sync`/`io-util`: the IO+time drivers and primitives zbus
+# (xdg-portal backend) needs inside the runtime — a missing IO driver panics
+# with "A Tokio 1.x context was found, but IO is disabled".
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 # rfd's xdg-portal backend forces ashpd's `wayland` feature, which pulls

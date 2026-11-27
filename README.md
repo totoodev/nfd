@@ -137,8 +137,39 @@ interface SaveDialogOptions extends DialogOptions {
 | macOS | AppKit `NSOpenPanel` / `NSSavePanel` | 主线程运行(见上) |
 | Linux | XDG Desktop Portal(D-Bus) | 无 portal 时自动降级 zenity;纯 Rust 依赖,**预编译产物不依赖 GTK** |
 
-Linux 构建的二进制按 glibc 2.17 基线链接(CentOS 7+ / Ubuntu 16.04+,
-以及 glibc 2.28 的信创 Kylin V10 / UOS V20 都能加载)。
+## Linux 运行要求
+
+预编译产物(实测 `nfd.linux-x64-gnu`)的完整要求:
+
+**加载(`require` 成功):**
+
+- **glibc ≥ 2.17** —— 二进制最高只用到 `GLIBC_2.17` 符号,仅链接
+  `libc / libm / libpthread / libdl`,无 GTK / libwayland / libdbus 等系统库。
+  信创 Kylin V10 / UOS V20(glibc 2.28)可直接加载。
+- **glibc 版 Node.js ≥ 14**(或 Bun)。**musl 系统(Alpine 等)暂不提供预编译包**。
+- x64 与 arm64 均有;npm 安装时自动选择对应平台包。
+
+**弹出对话框:**
+
+- 图形会话(X11 或 Wayland,即 `DISPLAY` / `WAYLAND_DISPLAY` 有效)。
+- D-Bus 会话总线(`DBUS_SESSION_BUS_ADDRESS`,桌面登录会话自带)。
+- **xdg-desktop-portal 与 zenity 至少安装一个**:
+  - `xdg-desktop-portal`(推荐,Kylin/UOS 上安装 `xdg-desktop-portal` +
+    对应桌面后端如 `xdg-desktop-portal-gtk`);
+  - 或 `zenity`(`yum/apt install zenity`)作为降级方案。
+
+缺后端时对话框无法显示:从 v0.1.1 起 Promise 会 **reject 并给出具体原因**
+(如 `nfd: the native dialog failed: ...`),不再像旧版那样静默返回 `null`
+被误认为"用户取消"。
+
+快速体检(在目标机器上执行):
+
+```bash
+node -v && ldd --version | head -1          # Node 与 glibc 版本
+which zenity; systemctl --user status xdg-desktop-portal 2>&1 | head -3
+echo "DISPLAY=$DISPLAY DBUS=$DBUS_SESSION_BUS_ADDRESS"
+node -e "require('@totoodev/nfd').pickFile().then(console.log).catch(console.error)"
+```
 
 ## 示例
 
