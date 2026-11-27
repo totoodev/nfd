@@ -1,0 +1,26 @@
+[package]
+name = "nfd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Native file dialogs (open / save / folder) for Node.js and Bun via napi-rs + rfd"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3.16.2", features = ["napi8"] }
+napi-derive = "3.7.1"
+# xdg-portal (pure Rust D-Bus) instead of gtk3: prebuilt binaries then have no
+# GTK system dependency; zenity is rfd's runtime fallback where no portal
+# exists. tokio flavor so ashpd/zbus share this addon's runtime.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+
+[build-dependencies]
+napi-build = "2.6.0"
+
+[profile.release]
+lto = true
+strip = "symbols"

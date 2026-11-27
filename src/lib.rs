@@ -1,0 +1,337 @@
+//! `@totoodev/nfd` — native file dialogs for Node.js & Bun (napi-rs + rfd).
+//!
+//! Exposes four async functions — `pickFolder`, `pickFile`, `pickFiles`,
+//! `saveFile` — that return a JS `Promise`, resolving to the chosen path(s)
+//! or `null` when the user cancels.
+//!
+//! # Threading
+//!
+//! The blocking `rfd` call never runs on the JS thread where it can be avoided:
+//!
+//! * **Windows / Linux** — the dialog runs on a background tokio blocking
+//!   thread (`spawn_blocking` on a dedicated runtime owned by this addon), so
+//!   the JS event loop stays fully responsive while the dialog is open.
+//! * **macOS** — AppKit only allows dialogs on the main thread and `rfd`
+//!   panics when called elsewhere in a non-`NSApplication` process like
+//!   Node/Bun (`"You are running RFD in NonWindowed environment"`). There the
+//!   dialog runs in the task's `resolve` step, i.e. on the JS/main thread:
+//!   the call still returns a `Promise` immediately, and the event loop is
+//!   only paused while the modal panel is open.
+
+// JS-facing object fields are camelCase (e.g. `defaultPath`); the napi macro
+// generates matching temporaries, so allow the lint crate-wide.
+#![allow(non_snake_case)]
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+use rfd::FileDialog;
+use tokio::runtime::{Builder as TokioBuilder, Runtime as TokioRuntime};
+
+// --------------------------------------------------------- JS-visible types --
+
+/// A file type filter shown in the dialog's format dropdown.
+#[napi(object)]
+pub struct FileFilter {
+    /// Display name of the filter, e.g. `"Images"`.
+    pub name: String,
+    /// File extensions without the leading dot, e.g. `["png", "jpg"]`.
+    /// A leading dot is tolerated and stripped.
+    pub extensions: Vec<String>,
+}
+
+/// Options shared by all dialogs.
+#[napi(object)]
+pub struct DialogOptions {
+    /// Dialog window title. Platform default when omitted.
+    pub title: Option<String>,
+    /// Initial directory to start in.
+    pub defaultPath: Option<String>,
+    /// File type filters. Ignored by `pickFolder`.
+    pub filters: Option<Vec<FileFilter>>,
+}
+
+/// Options for `saveFile`.
+#[napi(object)]
+pub struct SaveDialogOptions {
+    /// Dialog window title. Platform default when omitted.
+    pub title: Option<String>,
+    /// Initial directory to start in.
+    pub defaultPath: Option<String>,
+    /// File type filters.
+    pub filters: Option<Vec<FileFilter>>,
+    /// Pre-filled file name, e.g. `"report.pdf"`.
+    pub defaultName: Option<String>,
+}
+
+// ------------------------------------------------------- validated config --
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    PickFolder,
+    PickFile,
+    PickFiles,
+    SaveFile,
+}
+
+/// Options after validation / normalization.
+#[derive(Clone)]
+pub struct Config {
+    title: Option<String>,
+    default_path: Option<PathBuf>,
+    default_name: Option<String>,
+    /// `(display name, normalized extensions)` pairs.
+    filters: Vec<(String, Vec<String>)>,
+}
+
+fn non_empty(value: &str, field: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(napi::Error::from_reason(format!(
+            "nfd: `{field}` must not be empty"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_config(
+    title: Option<String>,
+    default_path: Option<String>,
+    default_name: Option<String>,
+    filters: Option<Vec<FileFilter>>,
+) -> Result<Config> {
+    let title = title.map(|t| non_empty(&t, "title")).transpose()?;
+    let default_path = default_path
+        .map(|p| non_empty(&p, "defaultPath"))
+        .transpose()?
+        .map(PathBuf::from);
+    let default_name = default_name
+        .map(|n| non_empty(&n, "defaultName"))
+        .transpose()?;
+
+    let mut normalized = Vec::new();
+    for filter in filters.unwrap_or_default() {
+        let name = non_empty(&filter.name, "filters[].name")?;
+        if filter.extensions.is_empty() {
+            return Err(napi::Error::from_reason(
+                "nfd: `filters[].extensions` must list at least one extension",
+            ));
+        }
+        let mut exts = Vec::with_capacity(filter.extensions.len());
+        for ext in &filter.extensions {
+            let ext = ext.trim().trim_start_matches('.').to_string();
+            if ext.is_empty() {
+                return Err(napi::Error::from_reason(
+                    "nfd: `filters[].extensions` must not contain empty extensions",
+                ));
+            }
+            exts.push(ext);
+        }
+        normalized.push((name, exts));
+    }
+
+    Ok(Config {
+        title,
+        default_path,
+        default_name,
+        filters: normalized,
+    })
+}
+
+// ---------------------------------------------------------- dialog runner --
+
+/// Dedicated tokio runtime: the blocking `rfd` call runs on its blocking pool
+/// (`spawn_blocking`), never on the JS thread.
+static RUNTIME: LazyLock<TokioRuntime> = LazyLock::new(|| {
+    TokioBuilder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("nfd")
+        .build()
+        .expect("nfd: failed to build the tokio runtime")
+});
+
+fn build_dialog(kind: Kind, cfg: &Config) -> Option<Vec<PathBuf>> {
+    let mut dialog = FileDialog::new();
+    if let Some(title) = &cfg.title {
+        dialog = dialog.set_title(title);
+    }
+    if let Some(dir) = &cfg.default_path {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(name) = &cfg.default_name {
+        dialog = dialog.set_file_name(name);
+    }
+    for (name, exts) in &cfg.filters {
+        dialog = dialog.add_filter(name, exts);
+    }
+    match kind {
+        Kind::PickFolder => dialog.pick_folder().map(|p| vec![p]),
+        Kind::PickFile => dialog.pick_file().map(|p| vec![p]),
+        Kind::PickFiles => dialog.pick_files(),
+        Kind::SaveFile => dialog.save_file().map(|p| vec![p]),
+    }
+}
+
+/// Runs the dialog and converts the outcome to path strings. `Ok(None)` means
+/// the user cancelled. A panic inside `rfd` is never allowed to cross the
+/// N-API boundary (it would abort the process): it becomes an `Err`.
+fn run_dialog(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
+    let paths = catch_unwind(AssertUnwindSafe(|| build_dialog(kind, &cfg)));
+    match paths {
+        Ok(paths) => Ok(paths.map(|paths| {
+            paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        })),
+        Err(_) => Err(napi::Error::from_reason(
+            "nfd: the native dialog panicked — on macOS dialogs must run on \
+             the main JS thread (worker threads are not supported)",
+        )),
+    }
+}
+
+/// Runs the blocking dialog on a background tokio thread and waits for it.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // used on Windows / Linux
+fn run_dialog_on_tokio(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
+    RUNTIME.block_on(async move {
+        tokio::task::spawn_blocking(move || {
+            // Keep the tokio context alive on this thread: on Linux the
+            // xdg-portal backend drives ashpd/zbus futures that expect one.
+            let _guard = RUNTIME.enter();
+            run_dialog(kind, cfg)
+        })
+        .await
+        .map_err(|e| napi::Error::from_reason(format!("nfd: dialog task failed: {e}")))?
+    })
+}
+
+// ------------------------------------------------------------ async tasks --
+
+/// What the background step produced.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // `Done` is built on Windows / Linux
+pub enum Step {
+    /// The dialog ran to completion (`None` = user cancelled).
+    Done(Option<Vec<String>>),
+    /// macOS only: the dialog must run on the main thread, so it is left for
+    /// `Task::resolve`, which napi executes on the JS thread.
+    RunOnMainThread { kind: Kind, cfg: Config },
+}
+
+/// Background work for one dialog. `T` selects the JS value type:
+/// `String` for a single path, `Vec<String>` for multi-select.
+pub struct DialogTask<T> {
+    kind: Kind,
+    cfg: Config,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T> DialogTask<T> {
+    fn new(kind: Kind, cfg: Config) -> Self {
+        Self {
+            kind,
+            cfg,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+fn run_step(kind: Kind, cfg: Config) -> Result<Step> {
+    // macOS: AppKit dialogs are main-thread only — `resolve` runs there.
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Step::RunOnMainThread { kind, cfg })
+    }
+    // Everywhere else: blocking dialog on a background tokio thread.
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Step::Done(run_dialog_on_tokio(kind, cfg)?))
+    }
+}
+
+fn finish_step(step: Step) -> Result<Option<Vec<String>>> {
+    match step {
+        Step::Done(paths) => Ok(paths),
+        Step::RunOnMainThread { kind, cfg } => run_dialog(kind, cfg),
+    }
+}
+
+/// Single-path dialogs: `pickFolder` / `pickFile` / `saveFile`.
+impl Task for DialogTask<String> {
+    type Output = Step;
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        run_step(self.kind, self.cfg.clone())
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(finish_step(output)?
+            .and_then(|paths| paths.into_iter().next()))
+    }
+}
+
+/// Multi-select: `pickFiles`.
+impl Task for DialogTask<Vec<String>> {
+    type Output = Step;
+    type JsValue = Option<Vec<String>>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        run_step(self.kind, self.cfg.clone())
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        finish_step(output)
+    }
+}
+
+// ------------------------------------------------------------------ exports --
+
+/// Show a "select folder" dialog.
+///
+/// Resolves to the folder path, or `null` when the user cancels.
+#[napi(ts_return_type = "Promise<string | null>")]
+pub fn pick_folder(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
+    let cfg = config_from(options)?;
+    Ok(AsyncTask::new(DialogTask::new(Kind::PickFolder, cfg)))
+}
+
+/// Show an "open file" dialog.
+///
+/// Resolves to the file path, or `null` when the user cancels.
+#[napi(ts_return_type = "Promise<string | null>")]
+pub fn pick_file(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
+    let cfg = config_from(options)?;
+    Ok(AsyncTask::new(DialogTask::new(Kind::PickFile, cfg)))
+}
+
+/// Show an "open file(s)" multi-select dialog.
+///
+/// Resolves to the selected file paths, or `null` when the user cancels.
+#[napi(ts_return_type = "Promise<string[] | null>")]
+pub fn pick_files(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<Vec<String>>>> {
+    let cfg = config_from(options)?;
+    Ok(AsyncTask::new(DialogTask::new(Kind::PickFiles, cfg)))
+}
+
+/// Show a "save file" dialog.
+///
+/// Resolves to the target path, or `null` when the user cancels.
+#[napi(ts_return_type = "Promise<string | null>")]
+pub fn save_file(options: Option<SaveDialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
+    let cfg = match options {
+        Some(o) => build_config(o.title, o.defaultPath, o.defaultName, o.filters)?,
+        None => build_config(None, None, None, None)?,
+    };
+    Ok(AsyncTask::new(DialogTask::new(Kind::SaveFile, cfg)))
+}
+
+fn config_from(options: Option<DialogOptions>) -> Result<Config> {
+    match options {
+        Some(o) => build_config(o.title, o.defaultPath, None, o.filters),
+        None => build_config(None, None, None, None),
+    }
+}

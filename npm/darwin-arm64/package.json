@@ -1,0 +1,38 @@
+{
+  "name": "@totoodev/nfd-darwin-arm64",
+  "version": "0.1.0",
+  "cpu": [
+    "arm64"
+  ],
+  "main": "nfd.darwin-arm64.node",
+  "files": [
+    "nfd.darwin-arm64.node"
+  ],
+  "description": "Native file dialogs (open / save / folder) for Node.js and Bun — napi-rs + rfd, multi-select and file filters, cancel returns null",
+  "keywords": [
+    "napi",
+    "nfd",
+    "rfd",
+    "file-dialog",
+    "native-dialog",
+    "open-dialog",
+    "save-dialog",
+    "folder-picker",
+    "node",
+    "bun"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">= 14"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/totoodev/nfd.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "os": [
+    "darwin"
+  ]
+}

@@ -1,0 +1,203 @@
+# Multi-platform build & npm publish for the @totoodev/nfd binding.
+#
+# - Every push / PR builds all six targets and runs the smoke test on the
+#   runner's own architecture.
+# - Linux targets are built with cargo-zigbuild with an explicit glibc
+#   baseline (`<triple>.2.17`), so the artifacts run on glibc >= 2.17
+#   (CentOS 7+ / Ubuntu 16.04+, and 信创 distros such as Kylin V10 / UOS V20
+#   with glibc 2.28; independent of runner image glibc). Without the version
+#   suffix zig links against recent glibc stubs and the binary picks up
+#   GLIBC_2.29+ symbol versions (pow, log2, gettid, ...) which fail to load
+#   on older glibc.
+# - The smoke test never opens a dialog (runners are headless).
+# - Pushing a tag `v*` publishes the platform packages + the root package to
+#   npm (requires the repository secret NPM_TOKEN for the very first release;
+#   later releases can use npm Trusted Publishing via OIDC).
+name: Build & Publish
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.settings.target }}
+    runs-on: ${{ matrix.settings.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: nfd.win32-x64-msvc.node
+            build: napi
+            smoke: true
+          - host: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact: nfd.win32-arm64-msvc.node
+            build: napi
+            smoke: true
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            artifact: nfd.darwin-arm64.node
+            build: napi
+            smoke: true
+          - host: macos-latest
+            target: x86_64-apple-darwin
+            artifact: nfd.darwin-x64.node
+            build: napi
+            smoke: false # cross-built on an arm64 runner
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: nfd.linux-x64-gnu.node
+            build: zig
+            smoke: true
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: nfd.linux-arm64-gnu.node
+            build: zig
+            smoke: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.settings.target }}
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # Windows / macOS: plain napi build (Apple x64<->arm64 cross-compiles
+      # with just the rustup target installed).
+      - name: Build (napi)
+        if: matrix.settings.build == 'napi'
+        run: npx napi build --platform --release --target ${{ matrix.settings.target }}
+
+      # Linux: cargo-zigbuild with an explicit glibc 2.17 baseline.
+      # The `.2.17` suffix is REQUIRED: without it zig links against recent
+      # glibc stubs and the artifact references GLIBC_2.29+ symbol versions
+      # that don't load on glibc 2.28 systems (Kylin V10 / UOS V20 / 信创).
+      - name: Install cargo-zigbuild
+        if: matrix.settings.build == 'zig'
+        run: |
+          python3 -m pip install ziglang
+          cargo install cargo-zigbuild --locked
+
+      - name: Build (cargo-zigbuild)
+        if: matrix.settings.build == 'zig'
+        run: |
+          cargo zigbuild --target ${{ matrix.settings.target }}.2.17 --release
+          cp target/${{ matrix.settings.target }}/release/libnfd.so ${{ matrix.settings.artifact }}
+
+      # Guard against glibc-requirement regressions: the artifact must not
+      # reference any symbol version newer than GLIBC_2.28.
+      - name: Check glibc symbol versions
+        if: matrix.settings.build == 'zig'
+        run: |
+          max=$(strings ${{ matrix.settings.artifact }} | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)
+          echo "max GLIBC symbol version referenced: $max"
+          if [ "$(printf '%s\n' "$max" GLIBC_2.28 | sort -V | tail -1)" != "GLIBC_2.28" ]; then
+            echo "::error::artifact requires $max > GLIBC_2.28 — will not load on glibc 2.28 (信创 Kylin/UOS)"
+            exit 1
+          fi
+
+      - name: Smoke test
+        if: matrix.settings.smoke
+        run: node test.mjs
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binding-${{ matrix.settings.target }}
+          path: ${{ matrix.settings.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the GitHub Release for the tag
+      id-token: write # npm Trusted Publishing (OIDC) — no token needed
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Trusted Publishing requires npm >= 11.5.1 (bundled with Node 24).
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download all binding artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # The publish job only needs the napi CLI. Installing the project's
+      # dependency tree via `npm ci` would fail: the optionalDependencies are
+      # our own not-yet-published platform packages, which no lockfile can
+      # resolve before the first release.
+      - name: Install @napi-rs/cli
+        run: npm install -g @napi-rs/cli@3.10.12
+
+      - name: Prepare platform packages
+        run: |
+          napi create-npm-dirs
+          napi artifacts --output-dir "$GITHUB_WORKSPACE/artifacts" --npm-dir ./npm
+          # --tag-style npm: take the release version from the v* tag
+          # (the default "lerna" style parses release-commit messages instead).
+          napi pre-publish --skip-optional-publish --tag-style npm
+          # Trusted Publishing verifies that repository.url matches the GitHub
+          # repo; enforce it on every manifest in case tooling rewrote them.
+          node -e '
+            const fs = require("fs");
+            const repo = { type: "git", url: "git+https://github.com/totoodev/nfd.git" };
+            for (const f of ["package.json", ...fs.readdirSync("npm").map(d => "npm/" + d + "/package.json")]) {
+              const j = JSON.parse(fs.readFileSync(f, "utf8"));
+              j.repository = repo;
+              fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+            }
+          '
+
+      - name: Publish platform packages
+        run: |
+          # Dual-mode auth: a configured NPM_TOKEN is used for the very first
+          # release (new packages cannot use Trusted Publishing before they
+          # exist on npm); afterwards unset the secret and publishing falls
+          # back to OIDC Trusted Publishing automatically.
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > .npmrc
+          fi
+          for d in npm/*/; do
+            echo "publishing $d"
+            npm publish "$d" --access public
+          done
+          rm -f .npmrc
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish root package
+        run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > .npmrc
+          fi
+          npm publish --access public
+          rm -f .npmrc
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -1,0 +1,5 @@
+/target
+node_modules/
+*.node
+.zcode/
+.DS_Store
