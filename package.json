@@ -35,12 +35,12 @@
     "packageName": "@totoodev/nfd"
   },
   "optionalDependencies": {
-    "@totoodev/nfd-win32-x64-msvc": "0.1.0",
-    "@totoodev/nfd-win32-arm64-msvc": "0.1.0",
-    "@totoodev/nfd-darwin-x64": "0.1.0",
-    "@totoodev/nfd-darwin-arm64": "0.1.0",
-    "@totoodev/nfd-linux-x64-gnu": "0.1.0",
-    "@totoodev/nfd-linux-arm64-gnu": "0.1.0"
+    "@totoodev/nfd-win32-x64-msvc": "0.1.1",
+    "@totoodev/nfd-win32-arm64-msvc": "0.1.1",
+    "@totoodev/nfd-darwin-x64": "0.1.1",
+    "@totoodev/nfd-darwin-arm64": "0.1.1",
+    "@totoodev/nfd-linux-x64-gnu": "0.1.1",
+    "@totoodev/nfd-linux-arm64-gnu": "0.1.1"
   },
   "publishConfig": {
     "access": "public"

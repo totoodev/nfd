@@ -652,6 +652,7 @@ dependencies = [
  "rfd",
  "tokio",
  "wayland-client",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

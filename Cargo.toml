@@ -31,6 +31,15 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 # identifiers for `set_parent`, which this addon never calls.
 wayland-client = { version = "0.31", features = ["dlopen"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Same 0.59 line rfd itself uses, for the topmost-dialog helper (see
+# `win_topmost` in src/lib.rs).
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [build-dependencies]
 napi-build = "2.6.0"
 

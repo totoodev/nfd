@@ -239,6 +239,11 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// N-API boundary (it would abort the process): it becomes an `Err` that
 /// carries the panic message.
 fn run_dialog(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
+    // Windows: without this the dialog pops up *behind* other windows,
+    // because our process owns no foreground window.
+    #[cfg(target_os = "windows")]
+    let _topmost = win_topmost::TopmostGuard::new();
+
     install_capture_logger();
     CAPTURE.with(|buf| buf.borrow_mut().clear());
     let paths = catch_unwind(AssertUnwindSafe(|| build_dialog(kind, &cfg)));
@@ -283,6 +288,119 @@ fn run_dialog_on_tokio(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
         .await
         .map_err(|e| napi::Error::from_reason(format!("nfd: dialog task failed: {e}")))?
     })
+}
+
+// ------------------------------------------------------ windows: topmost --
+
+/// Windows only: this addon has no foreground window, so the common
+/// open/save dialog tends to appear *behind* other windows. While a dialog
+/// is open, this guard keeps its HWND topmost — the same always-on-top
+/// behavior rfd gives the macOS panel (`CGShieldingWindowLevel`).
+#[cfg(target_os = "windows")]
+mod win_topmost {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    /// Window class shared by the legacy common dialogs (`GetOpenFileName`)
+    /// and the `IFileDialog` common item dialog rfd uses on Windows.
+    const DIALOG_CLASS: &str = "#32770";
+
+    const POLL: Duration = Duration::from_millis(50);
+
+    struct Ctx {
+        found: bool,
+        activate: bool,
+    }
+
+    /// Raises every visible dialog-class window of this process (in Z-order);
+    /// stops enumerating none, so concurrent dialogs are all covered.
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return TRUE;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            if n <= 0 || String::from_utf16_lossy(&class[..n as usize]) != DIALOG_CLASS {
+                return TRUE;
+            }
+            let flags =
+                SWP_NOMOVE | SWP_NOSIZE | if ctx.activate { 0 } else { SWP_NOACTIVATE };
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            if ctx.activate {
+                // Best effort — the Windows foreground lock may deny this;
+                // the topmost positioning above is what keeps the dialog
+                // visible regardless.
+                SetForegroundWindow(hwnd);
+            }
+            ctx.found = true;
+        }
+        TRUE
+    }
+
+    /// Returns whether a dialog window of this process was found and raised.
+    fn raise(activate: bool) -> bool {
+        let mut ctx = Ctx {
+            found: false,
+            activate,
+        };
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);
+        }
+        ctx.found
+    }
+
+    /// While alive, keeps the process's dialog window(s) topmost.
+    pub struct TopmostGuard {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TopmostGuard {
+        pub fn new() -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                // Activate (focus) only on the first sighting; afterwards just
+                // re-assert the topmost position so a later topmost window
+                // cannot cover the dialog.
+                let mut activated = false;
+                while !flag.load(Ordering::Relaxed) {
+                    if raise(!activated) {
+                        activated = true;
+                    }
+                    std::thread::sleep(POLL);
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for TopmostGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------ async tasks --

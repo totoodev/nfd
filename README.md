@@ -129,12 +129,15 @@ interface SaveDialogOptions extends DialogOptions {
 并发调用多个对话框是允许的(Windows / Linux 上会并排弹出;macOS 上按
 `resolve` 顺序先后弹出),但交互上建议一次只开一个。
 
+Windows 上对话框打开期间会被持续置顶(相当于 macOS 的面板层级):
+Node/Bun 进程没有前台窗口,不置顶的话对话框经常弹在其他窗口后面。
+
 ## 平台实现
 
 | 平台 | 后端 | 备注 |
 | --- | --- | --- |
-| Windows | Win32 通用对话框(COM) | `GetOpenFileName` / `IFileSaveDialog` |
-| macOS | AppKit `NSOpenPanel` / `NSSavePanel` | 主线程运行(见上) |
+| Windows | Win32 `IFileDialog` 通用对话框(COM) | **对话框强制置顶**(`HWND_TOPMOST`),不会弹在其他窗口后面 |
+| macOS | AppKit `NSOpenPanel` / `NSSavePanel` | 主线程运行(见上);面板固定在最顶层 |
 | Linux | XDG Desktop Portal(D-Bus) | 无 portal 时自动降级 zenity;纯 Rust 依赖,**预编译产物不依赖 GTK** |
 
 ## Linux 运行要求
