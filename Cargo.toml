@@ -18,6 +18,15 @@ napi-derive = "3.7.1"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+# rfd's xdg-portal backend forces ashpd's `wayland` feature, which pulls
+# wayland-client -> wayland-backend -> wayland-sys. `dlopen` (forwarded down
+# the whole chain) makes wayland-sys skip pkg-config/linking at build time and
+# load libwayland only at runtime, so neither the CI build nor the loaded
+# .node needs libwayland installed. rfd only touches Wayland window
+# identifiers for `set_parent`, which this addon never calls.
+wayland-client = { version = "0.31", features = ["dlopen"] }
+
 [build-dependencies]
 napi-build = "2.6.0"
 
