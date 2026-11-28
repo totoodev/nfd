@@ -18,6 +18,7 @@
     "build:debug": "napi build --platform",
     "test": "node test.mjs",
     "test:bun": "bun test.mjs",
+    "test:e2e": "node test-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "example": "node example/demo.mjs",
     "build:local": "node scripts/build-local.mjs"
