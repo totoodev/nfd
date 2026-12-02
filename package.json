@@ -1,6 +1,6 @@
 {
   "name": "@totoodev/nfd",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Native file dialogs (open / save / folder) for Node.js and Bun — napi-rs + rfd, multi-select and file filters, cancel returns null",
   "main": "index.js",
   "types": "index.d.ts",
@@ -36,12 +36,12 @@
     "packageName": "@totoodev/nfd"
   },
   "optionalDependencies": {
-    "@totoodev/nfd-win32-x64-msvc": "0.1.1",
-    "@totoodev/nfd-win32-arm64-msvc": "0.1.1",
-    "@totoodev/nfd-darwin-x64": "0.1.1",
-    "@totoodev/nfd-darwin-arm64": "0.1.1",
-    "@totoodev/nfd-linux-x64-gnu": "0.1.1",
-    "@totoodev/nfd-linux-arm64-gnu": "0.1.1"
+    "@totoodev/nfd-win32-x64-msvc": "0.1.2",
+    "@totoodev/nfd-win32-arm64-msvc": "0.1.2",
+    "@totoodev/nfd-darwin-x64": "0.1.2",
+    "@totoodev/nfd-darwin-arm64": "0.1.2",
+    "@totoodev/nfd-linux-x64-gnu": "0.1.2",
+    "@totoodev/nfd-linux-arm64-gnu": "0.1.2"
   },
   "publishConfig": {
     "access": "public"

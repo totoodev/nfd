@@ -121,7 +121,9 @@ interface SaveDialogOptions extends DialogOptions {
   (`"You are running RFD in NonWindowed environment"`)。因此 macOS 上对话框
   在任务的 `resolve` 阶段运行,即 **JS 主线程**:`Promise` 依旧立即返回,
   事件循环仅在模态面板打开期间暂停(与 Electron 同步对话框一致),面板
-  关闭后自动恢复。
+  关闭后自动恢复。面板关闭后本包会短暂排空主 run loop,让面板的关闭动画
+  与窗口销毁真正完成——否则面板会在对话框原位留下一个隐形窗口,鼠标移入
+  该区域会一直显示旋转光标(Node/Bun 之后不会再驱动 AppKit 事件循环)。
 
 由此,macOS 还有一个限制:**请在主 JS 线程调用本包**(worker_threads 里
 调用会 reject);Windows / Linux 无此限制。

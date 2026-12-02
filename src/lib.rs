@@ -16,7 +16,10 @@
 //!   Node/Bun (`"You are running RFD in NonWindowed environment"`). There the
 //!   dialog runs in the task's `resolve` step, i.e. on the JS/main thread:
 //!   the call still returns a `Promise` immediately, and the event loop is
-//!   only paused while the modal panel is open.
+//!   only paused while the modal panel is open. Afterwards the addon drains
+//!   the main run loop until the panel's window is torn down — see
+//!   `macos_teardown`, without which the panel would leave an invisible
+//!   window behind that spins the cursor (see the module docs).
 
 // JS-facing object fields are camelCase (e.g. `defaultPath`); the napi macro
 // generates matching temporaries, so allow the lint crate-wide.
@@ -247,6 +250,12 @@ fn run_dialog(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
     install_capture_logger();
     CAPTURE.with(|buf| buf.borrow_mut().clear());
     let paths = catch_unwind(AssertUnwindSafe(|| build_dialog(kind, &cfg)));
+    // macOS: complete the panel's close animation / window teardown before
+    // returning — afterwards nothing in Node/Bun pumps AppKit's run loop
+    // anymore, and an unfinished teardown leaves an invisible window behind
+    // that spins the cursor (see `macos_teardown`).
+    #[cfg(target_os = "macos")]
+    macos_teardown::finish_dialog();
     let captured = CAPTURE.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
     match paths {
         Ok(Some(paths)) => Ok(Some(
@@ -399,6 +408,124 @@ mod win_topmost {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+}
+
+// ------------------------------------------------- macos: dialog teardown --
+
+/// macOS only: finishes the panel's close animation and window teardown
+/// after the modal dialog has returned.
+///
+/// `rfd` shows `NSOpenPanel` / `NSSavePanel` via `runModal`. When the modal
+/// session ends, the panel closes with an animation whose driver — and the
+/// final destruction of the panel's window — are ordinary main-run-loop
+/// sources. A CLI runtime like Node/Bun never pumps AppKit's run loop again
+/// after the dialog call, so that teardown never completes: the panel's
+/// window stays on screen (`CGWindowList`: onscreen, alpha ramping to 0) at
+/// the frame the dialog had — invisible, but still hit-testable and raised
+/// above normal windows (`CGShieldingWindowLevel`). The WindowServer keeps
+/// routing mouse events into it, this process never answers them (no AppKit
+/// event loop runs here), and macOS shows the spinning wait cursor over
+/// exactly that region of the screen — for as long as the process lives.
+///
+/// The fix: drain the main run loop until this process has no window left
+/// on screen, i.e. until the close animation and teardown have finished.
+/// When no dialog window exists (failed/preflight calls) this returns
+/// immediately without touching the run loop.
+///
+/// Must be called on the main thread (that is where `run_dialog` runs on
+/// macOS); off the main thread it is a no-op.
+#[cfg(target_os = "macos")]
+mod macos_teardown {
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    /// `CGWindowListOption::OnScreenOnly`.
+    const ON_SCREEN_ONLY: u32 = 1 << 0;
+    /// `CFNumberType::SInt32`.
+    const NUMBER_SINT32: i32 = 3;
+    /// Cap on the run-loop drain: the teardown completes within a few
+    /// hundred milliseconds; a stuck one must never hang the host runtime.
+    const MAX_DRAIN: Duration = Duration::from_secs(1);
+    /// One run-loop slice; while the close animation runs, the animation
+    /// source keeps the slices short, so this costs far less in practice.
+    const SLICE: f64 = 0.05;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: i32, value_ptr: *mut i32) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+        static kCGWindowOwnerPID: *const c_void;
+    }
+
+    extern "C" {
+        fn pthread_main_np() -> i32;
+    }
+
+    /// How many windows this process currently has on screen.
+    fn on_screen_windows() -> usize {
+        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY, 0) };
+        if list.is_null() {
+            return 0;
+        }
+        let pid = std::process::id() as i32;
+        let mut count = 0usize;
+        unsafe {
+            for i in 0..CFArrayGetCount(list) {
+                let dict = CFArrayGetValueAtIndex(list, i);
+                let num = CFDictionaryGetValue(dict, kCGWindowOwnerPID);
+                if num.is_null() {
+                    continue;
+                }
+                let mut owner = 0i32;
+                if CFNumberGetValue(num, NUMBER_SINT32, &mut owner) != 0 && owner == pid {
+                    count += 1;
+                }
+            }
+            CFRelease(list);
+        }
+        count
+    }
+
+    pub fn finish_dialog() {
+        if unsafe { pthread_main_np() } == 0 {
+            return; // pumping any other run loop would not drive the panel's teardown
+        }
+        let started = Instant::now();
+        while on_screen_windows() > 0 {
+            if started.elapsed() >= MAX_DRAIN {
+                break;
+            }
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, SLICE, 1) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// With no window on screen the drain must return at once and never
+        /// touch the run loop.
+        #[test]
+        fn finish_dialog_is_noop_without_windows() {
+            let started = Instant::now();
+            finish_dialog();
+            assert!(started.elapsed() < Duration::from_millis(200));
         }
     }
 }
