@@ -6,6 +6,8 @@
 //
 //   * pickFile / pickFiles / pickFolder / saveFile — confirm paths
 //   * cancel via Escape — resolves to `null` (not an empty array)
+//   * `id` correlation — replies echo the id (`{ id, path }` / `{ id, paths }`),
+//     including on cancel where `path` / `paths` is `null`
 //   * `title` reaches the dialog layer
 //   * the JS event loop keeps ticking while a dialog is open (Linux)
 //   * backend failure (no D-Bus) rejects with a reason instead of `null`
@@ -242,6 +244,57 @@ async function main() {
       }
     );
     assert.equal(got, null);
+  });
+
+  // --- correlation id: the reply always carries the id, even on cancel ---
+
+  await scenario("pickFile-id-confirm", async () => {
+    const got = await drive(
+      () => pickFile({ id: "req-1", title: "nfd-e2e pickFile id", defaultPath: single }),
+      async (id, promise) => {
+        focus(id);
+        await sleep(300);
+        typeText("a"); // type-to-select: highlights a.txt
+        await sleep(400);
+        pressKeys("Return");
+        return promise;
+      }
+    );
+    // Tagged shape — and the id comes back verbatim (string stays string).
+    assert.deepEqual(got, { id: "req-1", path: join(single, "a.txt") });
+  });
+
+  await scenario("pickFile-id-cancel", async () => {
+    const got = await drive(
+      () => pickFile({ id: 2, title: "nfd-e2e pickFile id cancel", defaultPath: single }),
+      async (id, promise) => {
+        focus(id);
+        await sleep(300);
+        pressKeys("Escape");
+        return promise;
+      }
+    );
+    // Cancel with an id is still a closed loop: the object comes back with
+    // `path: null` — never bare `null` — so the request can be matched.
+    assert.deepEqual(got, { id: 2, path: null });
+  });
+
+  await scenario("pickFiles-id-confirm", async () => {
+    const got = await drive(
+      () => pickFiles({ id: "req-3", title: "nfd-e2e pickFiles id", defaultPath: multi }),
+      async (id, promise) => {
+        focus(id);
+        await sleep(300);
+        pressKeys("ctrl+a"); // select exactly x1.txt + x2.txt
+        await sleep(400);
+        clickConfirm(id);
+        return promise;
+      }
+    );
+    assert.deepEqual(
+      { ...got, paths: [...got.paths].sort() },
+      { id: "req-3", paths: [join(multi, "x1.txt"), join(multi, "x2.txt")].sort() }
+    );
   });
 
   await scenario("pickFiles-confirm", async () => {

@@ -17,6 +17,20 @@ export interface DialogOptions {
   defaultPath?: string
   /** File type filters. Ignored by `pickFolder`. */
   filters?: Array<FileFilter>
+  /**
+   * Caller-defined correlation id, echoed back with the result so a
+   * request/response bridge can match every reply to its request. `string`
+   * (non-empty) or `number` (finite), returned verbatim. When present the
+   * promise resolves to `{ id, path }` / `{ id, paths }` instead of the bare
+   * path(s) — including on cancel, where `path` / `paths` is `null`.
+   *
+   * The overloads on the dialog functions key off this field: pass `id`
+   * inline (or type a variable as `DialogOptions & { id: string | number }`)
+   * to get the `{ id, path }` result type. A `DialogOptions` variable typed
+   * with `id` optional resolves to the bare `string | null` overload — cast
+   * or retype it if you need the tagged shape in TypeScript.
+   */
+  id?: string | number
 }
 
 /** A file type filter shown in the dialog's format dropdown. */
@@ -33,22 +47,31 @@ export interface FileFilter {
 /**
  * Show an "open file" dialog.
  *
- * Resolves to the file path, or `null` when the user cancels.
+ * Resolves to the file path, or `null` when the user cancels. With
+ * `options.id`, resolves to `{ id, path }` instead (`path` is `null` on
+ * cancel), so the reply always carries the request's id.
  */
+export declare function pickFile(options: DialogOptions & { id: string | number }): Promise<TaggedPathResult>;
 export declare function pickFile(options?: DialogOptions | undefined | null): Promise<string | null>
 
 /**
  * Show an "open file(s)" multi-select dialog.
  *
- * Resolves to the selected file paths, or `null` when the user cancels.
+ * Resolves to the selected file paths, or `null` when the user cancels. With
+ * `options.id`, resolves to `{ id, paths }` instead (`paths` is `null` on
+ * cancel), so the reply always carries the request's id.
  */
+export declare function pickFiles(options: DialogOptions & { id: string | number }): Promise<TaggedPathsResult>;
 export declare function pickFiles(options?: DialogOptions | undefined | null): Promise<string[] | null>
 
 /**
  * Show a "select folder" dialog.
  *
- * Resolves to the folder path, or `null` when the user cancels.
+ * Resolves to the folder path, or `null` when the user cancels. With
+ * `options.id`, resolves to `{ id, path }` instead (`path` is `null` on
+ * cancel), so the reply always carries the request's id.
  */
+export declare function pickFolder(options: DialogOptions & { id: string | number }): Promise<TaggedPathResult>;
 export declare function pickFolder(options?: DialogOptions | undefined | null): Promise<string | null>
 
 /** Options for `saveFile`. */
@@ -61,11 +84,44 @@ export interface SaveDialogOptions {
   filters?: Array<FileFilter>
   /** Pre-filled file name, e.g. `"report.pdf"`. */
   defaultName?: string
+  /**
+   * Caller-defined correlation id, echoed back with the result — see
+   * `DialogOptions.id`.
+   */
+  id?: string | number
 }
 
 /**
  * Show a "save file" dialog.
  *
- * Resolves to the target path, or `null` when the user cancels.
+ * Resolves to the target path, or `null` when the user cancels. With
+ * `options.id`, resolves to `{ id, path }` instead (`path` is `null` on
+ * cancel), so the reply always carries the request's id.
  */
+export declare function saveFile(options: SaveDialogOptions & { id: string | number }): Promise<TaggedPathResult>;
 export declare function saveFile(options?: SaveDialogOptions | undefined | null): Promise<string | null>
+
+/**
+ * Result of a single-path dialog (`pickFolder` / `pickFile` / `saveFile`)
+ * that was called with an `id`.
+ *
+ * Always an object — never `null` — so a cancelled request still echoes its
+ * `id` (with `path: null`) and every reply can be matched to its request.
+ */
+export interface TaggedPathResult {
+  /** Echo of the caller-supplied `id`, unchanged. */
+  id: string | number
+  /** The chosen path, or `null` when the user cancelled. */
+  path: string | null
+}
+
+/**
+ * Result of a multi-select dialog (`pickFiles`) that was called with an `id`.
+ * Same contract as `TaggedPathResult`, with `paths` for the selection.
+ */
+export interface TaggedPathsResult {
+  /** Echo of the caller-supplied `id`, unchanged. */
+  id: string | number
+  /** The chosen paths, or `null` when the user cancelled. */
+  paths: Array<string> | null
+}

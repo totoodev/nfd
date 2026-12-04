@@ -3,7 +3,9 @@
 原生系统文件对话框(Node.js / Bun):**Windows / macOS / Linux**,基于
 [napi-rs](https://napi.rs) + [rfd](https://github.com/PolyMeilex/rfd)。
 
-四个接口,取消一律返回 `null`:
+四个接口,取消一律返回 `null`。给选项传 `id` 时改为回传
+`{ id, path }` / `{ id, paths }`(`path` / `paths` 取消时为 `null`,但 `id` 总是带回),
+方便把结果对回发起它的那次请求 —— 详见[关联 id](#关联-id)。
 
 | 接口 | 说明 | 返回 |
 | --- | --- | --- |
@@ -46,6 +48,10 @@ const dir = await pickFolder({ defaultPath: process.env.HOME });
 
 // 保存文件(预填文件名)
 const target = await saveFile({ defaultName: "untitled.txt", filters: [{ name: "Text", extensions: ["txt"] }] });
+
+// 传 id → 结果带上它,取消时也带(`path` 为 null)
+const r = await pickFile({ id: "req-42", title: "选择一张图片" });
+// 确认: { id: "req-42", path: "/home/u/a.png" } / 取消: { id: "req-42", path: null }
 ```
 
 TypeScript 类型开箱即用:
@@ -56,25 +62,35 @@ import { pickFile, type DialogOptions, type FileFilter } from "@totoodev/nfd";
 const filters: FileFilter[] = [{ name: "Images", extensions: ["png", "jpg"] }];
 const options: DialogOptions = { title: "Pick an image", filters };
 const file: string | null = await pickFile(options);
+
+// 带 id 的调用按重载解析成 `{ id, path }`
+const r = await pickFile({ id: "req-42", ...options });
+const id: string | number = r.id;
+const path: string | null = r.path; // null = 用户取消
 ```
 
 ## API
 
-### `pickFolder(options?: DialogOptions): Promise<string | null>`
+### `pickFolder(options?): Promise<...>`
 
 打开"选择文件夹"对话框。`filters` 字段被忽略。
 
-### `pickFile(options?: DialogOptions): Promise<string | null>`
+### `pickFile(options?): Promise<...>`
 
 打开"打开文件"对话框,单选。
 
-### `pickFiles(options?: DialogOptions): Promise<string[] | null>`
+### `pickFiles(options?): Promise<...>`
 
 打开"打开文件"对话框,多选。取消返回 `null`(不是空数组)。
 
-### `saveFile(options?: SaveDialogOptions): Promise<string | null>`
+### `saveFile(options?): Promise<...>`
 
 打开"保存文件"对话框。
+
+四个接口的返回都取决于有没有传 `id`(见[关联 id](#关联-id)):
+不传时是裸路径(`string | string[] | null`),传了则永远是
+`{ id, path }` / `{ id, paths }`。TypeScript 里用重载区分,传 `id` 的调用
+自动拿到带 `id` 字段的对象类型。
 
 ### 选项
 
@@ -93,11 +109,18 @@ interface DialogOptions {
   defaultPath?: string;
   /** 文件类型过滤器;pickFolder 忽略 */
   filters?: FileFilter[];
+  /**
+   * 关联 id:调用方自定义的请求标识,原样随结果返回(`string` 或 `number`)。
+   * 传了它,结果就是 `{ id, path }` / `{ id, paths }` —— 详见「关联 id」。
+   */
+  id?: string | number;
 }
 
 interface SaveDialogOptions extends DialogOptions {
   /** 预填文件名,如 "report.pdf" */
   defaultName?: string;
+  /** 同 DialogOptions.id */
+  id?: string | number;
 }
 ```
 
@@ -108,6 +131,31 @@ interface SaveDialogOptions extends DialogOptions {
 - 非法选项(空 `name`、空扩展名、空白路径等)**同步抛出** `Error`,
   在打开对话框之前失败,方便尽早暴露调用错误。
 - 对话框内部错误(如 macOS 上从 worker 线程调用)使 Promise **reject**。
+
+## 关联 id
+
+把选项里的 `id` 当作"这次请求的编号"传进来,结果就带着它回来 —— 尤其适合
+IPC / WebSocket / RPC 这类一问一答的桥:结果要能对回发起它的那次请求,而
+取消也必须算一个"回话"。
+
+```js
+// 请求侧
+const r = await pickFile({ id: msg.id, title: "选择一张图片" });
+
+// 确认 → { id: "req-42", path: "/home/u/a.png" }
+// 取消 → { id: "req-42", path: null }
+send({ ...msg, result: r }); // r.id === msg.id,直接回传即可
+```
+
+规则:
+
+- `id` 取 `string`(非空)或 `number`(有限),**原样**回传 —— 不做 trim、
+  不改类型,`42` 回来还是数字 `42`,`"42"` 回来还是字符串 `"42"`,
+  用 `===` 匹配没问题。大整数请传字符串(JS 的 number 到 2^53 就不准了)。
+- 传了 `id`,`path` / `paths` 就是 `string | string[] | null` —— **取消时为
+  `null` 而整个结果不为 `null`**,这样每个请求都恰好收到一个可匹配的回话。
+- 不传 `id` 行为与旧版完全一致:确认返回路径,取消返回 `null`。
+- `pickFiles` 对应的字段叫 `paths`,其余三个叫 `path`。
 
 ## 线程模型
 

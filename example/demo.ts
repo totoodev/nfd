@@ -8,6 +8,8 @@ import {
   type DialogOptions,
   type FileFilter,
   type SaveDialogOptions,
+  type TaggedPathResult,
+  type TaggedPathsResult,
 } from "../index.js";
 
 const images: FileFilter = { name: "Images", extensions: ["png", "jpg", "jpeg"] };
@@ -30,4 +32,15 @@ export async function run(): Promise<void> {
   const target: string | null = await saveFile(saveOptions);
 
   console.log({ folder, file, files, target });
+
+  // With `id`, the result is tagged with the echo of that id — including on
+  // cancel, where `path` / `paths` is `null` — so a request/response bridge
+  // can match every reply to its request.
+  const tagged: TaggedPathResult = await pickFile({ ...openOptions, id: "req-1" });
+  const taggedSave: TaggedPathResult = await saveFile({ ...saveOptions, id: 2 });
+  const taggedMulti: TaggedPathsResult = await pickFiles({ ...openOptions, id: "req-3" });
+
+  // The id comes back unchanged (`string` stays `string`, `number` stays
+  // `number`), so it can be matched with `===`.
+  console.log(tagged.id, tagged.path ?? "(cancelled)", taggedSave.id, taggedMulti.paths);
 }

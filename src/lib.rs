@@ -4,6 +4,11 @@
 //! `saveFile` — that return a JS `Promise`, resolving to the chosen path(s)
 //! or `null` when the user cancels.
 //!
+//! Options may carry an `id` — a caller-defined correlation token. When
+//! present, the promise resolves to `{ id, path }` / `{ id, paths }` instead
+//! of the bare path(s), so a request/response bridge can match every reply
+//! (including a cancel, which comes back as `{ id, path: null }`).
+//!
 //! # Threading
 //!
 //! The blocking `rfd` call never runs on the JS thread where it can be avoided:
@@ -57,6 +62,18 @@ pub struct DialogOptions {
     pub defaultPath: Option<String>,
     /// File type filters. Ignored by `pickFolder`.
     pub filters: Option<Vec<FileFilter>>,
+    /// Caller-defined correlation id, echoed back with the result so a
+    /// request/response bridge can match every reply to its request. `string`
+    /// (non-empty) or `number` (finite), returned verbatim. When present the
+    /// promise resolves to `{ id, path }` / `{ id, paths }` instead of the bare
+    /// path(s) — including on cancel, where `path` / `paths` is `null`.
+    ///
+    /// The overloads on the dialog functions key off this field: pass `id`
+    /// inline (or type a variable as `DialogOptions & { id: string | number }`)
+    /// to get the `{ id, path }` result type. A `DialogOptions` variable typed
+    /// with `id` optional resolves to the bare `string | null` overload — cast
+    /// or retype it if you need the tagged shape in TypeScript.
+    pub id: Option<Either<String, f64>>,
 }
 
 /// Options for `saveFile`.
@@ -70,7 +87,38 @@ pub struct SaveDialogOptions {
     pub filters: Option<Vec<FileFilter>>,
     /// Pre-filled file name, e.g. `"report.pdf"`.
     pub defaultName: Option<String>,
+    /// Caller-defined correlation id, echoed back with the result — see
+    /// `DialogOptions.id`.
+    pub id: Option<Either<String, f64>>,
 }
+
+/// Result of a single-path dialog (`pickFolder` / `pickFile` / `saveFile`)
+/// that was called with an `id`.
+///
+/// Always an object — never `null` — so a cancelled request still echoes its
+/// `id` (with `path: null`) and every reply can be matched to its request.
+#[napi(object, use_nullable = true)]
+pub struct TaggedPathResult {
+    /// Echo of the caller-supplied `id`, unchanged.
+    pub id: Either<String, f64>,
+    /// The chosen path, or `null` when the user cancelled.
+    pub path: Option<String>,
+}
+
+/// Result of a multi-select dialog (`pickFiles`) that was called with an `id`.
+/// Same contract as `TaggedPathResult`, with `paths` for the selection.
+#[napi(object, use_nullable = true)]
+pub struct TaggedPathsResult {
+    /// Echo of the caller-supplied `id`, unchanged.
+    pub id: Either<String, f64>,
+    /// The chosen paths, or `null` when the user cancelled.
+    pub paths: Option<Vec<String>>,
+}
+
+/// A correlation id as it crosses the N-API boundary: JS `string | number`.
+/// Kept verbatim (never trimmed or coerced) so it can be matched against the
+/// request it came from.
+type JsId = Either<String, f64>;
 
 // ------------------------------------------------------- validated config --
 
@@ -90,6 +138,8 @@ pub struct Config {
     default_name: Option<String>,
     /// `(display name, normalized extensions)` pairs.
     filters: Vec<(String, Vec<String>)>,
+    /// Caller-defined correlation id, echoed back with the result.
+    id: Option<JsId>,
 }
 
 fn non_empty(value: &str, field: &str) -> Result<String> {
@@ -102,11 +152,34 @@ fn non_empty(value: &str, field: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates the caller-supplied correlation id. Strings are echoed back
+/// verbatim (unlike `title` & friends they are NOT trimmed — the caller may
+/// match on the exact value), so only blank ones are rejected; numbers must be
+/// finite (`NaN` / `Infinity` are never meaningful identifiers).
+fn valid_id(id: JsId) -> Result<JsId> {
+    match &id {
+        Either::A(s) => {
+            if s.trim().is_empty() {
+                return Err(napi::Error::from_reason("nfd: `id` must not be empty"));
+            }
+        }
+        Either::B(n) => {
+            if !n.is_finite() {
+                return Err(napi::Error::from_reason(
+                    "nfd: `id` must be a finite number",
+                ));
+            }
+        }
+    }
+    Ok(id)
+}
+
 fn build_config(
     title: Option<String>,
     default_path: Option<String>,
     default_name: Option<String>,
     filters: Option<Vec<FileFilter>>,
+    id: Option<JsId>,
 ) -> Result<Config> {
     let title = title.map(|t| non_empty(&t, "title")).transpose()?;
     let default_path = default_path
@@ -116,6 +189,7 @@ fn build_config(
     let default_name = default_name
         .map(|n| non_empty(&n, "defaultName"))
         .transpose()?;
+    let id = id.map(valid_id).transpose()?;
 
     let mut normalized = Vec::new();
     for filter in filters.unwrap_or_default() {
@@ -143,6 +217,7 @@ fn build_config(
         default_path,
         default_name,
         filters: normalized,
+        id,
     })
 }
 
@@ -580,32 +655,64 @@ fn finish_step(step: Step) -> Result<Option<Vec<String>>> {
     }
 }
 
+/// Wraps a finished single-path dialog for JS. Without an `id` the bare path
+/// comes back (`None` → `null` on cancel, the documented contract). With one,
+/// a `TaggedPathResult` comes back instead — including on cancel, where
+/// `path` is `None` (→ `null`): the id is echoed on *every* reply so a
+/// request/response bridge can close each request with exactly one message.
+fn single_value(
+    id: &Option<JsId>,
+    path: Option<String>,
+) -> Option<Either<String, TaggedPathResult>> {
+    match id {
+        Some(id) => Some(Either::B(TaggedPathResult {
+            id: id.clone(),
+            path,
+        })),
+        None => path.map(Either::A),
+    }
+}
+
+/// Multi-select counterpart of `single_value`.
+fn multi_value(
+    id: &Option<JsId>,
+    paths: Option<Vec<String>>,
+) -> Option<Either<Vec<String>, TaggedPathsResult>> {
+    match id {
+        Some(id) => Some(Either::B(TaggedPathsResult {
+            id: id.clone(),
+            paths,
+        })),
+        None => paths.map(Either::A),
+    }
+}
+
 /// Single-path dialogs: `pickFolder` / `pickFile` / `saveFile`.
 impl Task for DialogTask<String> {
     type Output = Step;
-    type JsValue = Option<String>;
+    type JsValue = Option<Either<String, TaggedPathResult>>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         run_step(self.kind, self.cfg.clone())
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(finish_step(output)?
-            .and_then(|paths| paths.into_iter().next()))
+        let path = finish_step(output)?.and_then(|paths| paths.into_iter().next());
+        Ok(single_value(&self.cfg.id, path))
     }
 }
 
 /// Multi-select: `pickFiles`.
 impl Task for DialogTask<Vec<String>> {
     type Output = Step;
-    type JsValue = Option<Vec<String>>;
+    type JsValue = Option<Either<Vec<String>, TaggedPathsResult>>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         run_step(self.kind, self.cfg.clone())
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        finish_step(output)
+        Ok(multi_value(&self.cfg.id, finish_step(output)?))
     }
 }
 
@@ -613,8 +720,12 @@ impl Task for DialogTask<Vec<String>> {
 
 /// Show a "select folder" dialog.
 ///
-/// Resolves to the folder path, or `null` when the user cancels.
-#[napi(ts_return_type = "Promise<string | null>")]
+/// Resolves to the folder path, or `null` when the user cancels. With
+/// `options.id`, resolves to `{ id, path }` instead (`path` is `null` on
+/// cancel), so the reply always carries the request's id.
+#[napi(
+    ts_type = "(options: DialogOptions & { id: string | number }): Promise<TaggedPathResult>;\nexport declare function pickFolder(options?: DialogOptions | undefined | null): Promise<string | null>"
+)]
 pub fn pick_folder(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
     let cfg = config_from(options)?;
     Ok(AsyncTask::new(DialogTask::new(Kind::PickFolder, cfg)))
@@ -622,8 +733,12 @@ pub fn pick_folder(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTas
 
 /// Show an "open file" dialog.
 ///
-/// Resolves to the file path, or `null` when the user cancels.
-#[napi(ts_return_type = "Promise<string | null>")]
+/// Resolves to the file path, or `null` when the user cancels. With
+/// `options.id`, resolves to `{ id, path }` instead (`path` is `null` on
+/// cancel), so the reply always carries the request's id.
+#[napi(
+    ts_type = "(options: DialogOptions & { id: string | number }): Promise<TaggedPathResult>;\nexport declare function pickFile(options?: DialogOptions | undefined | null): Promise<string | null>"
+)]
 pub fn pick_file(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
     let cfg = config_from(options)?;
     Ok(AsyncTask::new(DialogTask::new(Kind::PickFile, cfg)))
@@ -631,8 +746,12 @@ pub fn pick_file(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<
 
 /// Show an "open file(s)" multi-select dialog.
 ///
-/// Resolves to the selected file paths, or `null` when the user cancels.
-#[napi(ts_return_type = "Promise<string[] | null>")]
+/// Resolves to the selected file paths, or `null` when the user cancels. With
+/// `options.id`, resolves to `{ id, paths }` instead (`paths` is `null` on
+/// cancel), so the reply always carries the request's id.
+#[napi(
+    ts_type = "(options: DialogOptions & { id: string | number }): Promise<TaggedPathsResult>;\nexport declare function pickFiles(options?: DialogOptions | undefined | null): Promise<string[] | null>"
+)]
 pub fn pick_files(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask<Vec<String>>>> {
     let cfg = config_from(options)?;
     Ok(AsyncTask::new(DialogTask::new(Kind::PickFiles, cfg)))
@@ -640,20 +759,24 @@ pub fn pick_files(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask
 
 /// Show a "save file" dialog.
 ///
-/// Resolves to the target path, or `null` when the user cancels.
-#[napi(ts_return_type = "Promise<string | null>")]
+/// Resolves to the target path, or `null` when the user cancels. With
+/// `options.id`, resolves to `{ id, path }` instead (`path` is `null` on
+/// cancel), so the reply always carries the request's id.
+#[napi(
+    ts_type = "(options: SaveDialogOptions & { id: string | number }): Promise<TaggedPathResult>;\nexport declare function saveFile(options?: SaveDialogOptions | undefined | null): Promise<string | null>"
+)]
 pub fn save_file(options: Option<SaveDialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
     let cfg = match options {
-        Some(o) => build_config(o.title, o.defaultPath, o.defaultName, o.filters)?,
-        None => build_config(None, None, None, None)?,
+        Some(o) => build_config(o.title, o.defaultPath, o.defaultName, o.filters, o.id)?,
+        None => build_config(None, None, None, None, None)?,
     };
     Ok(AsyncTask::new(DialogTask::new(Kind::SaveFile, cfg)))
 }
 
 fn config_from(options: Option<DialogOptions>) -> Result<Config> {
     match options {
-        Some(o) => build_config(o.title, o.defaultPath, None, o.filters),
-        None => build_config(None, None, None, None),
+        Some(o) => build_config(o.title, o.defaultPath, None, o.filters, o.id),
+        None => build_config(None, None, None, None, None),
     }
 }
 
@@ -679,5 +802,99 @@ mod tests {
             probe.is_ok(),
             "tokio runtime must have its IO driver enabled (enable_all/net)"
         );
+    }
+
+    fn id_str(s: &str) -> JsId {
+        Either::A(s.to_string())
+    }
+
+    /// `id` is a correlation token: blank strings and non-finite numbers are
+    /// caller bugs and must be rejected before any dialog opens.
+    #[test]
+    fn valid_id_accepts_strings_and_finite_numbers() {
+        assert!(valid_id(id_str("task-1")).is_ok());
+        assert!(valid_id(id_str(" 0 ")).is_ok()); // kept verbatim
+        assert!(valid_id(Either::B(0.0)).is_ok());
+        assert!(valid_id(Either::B(-1.5)).is_ok());
+    }
+
+    #[test]
+    fn valid_id_rejects_blank_and_non_finite() {
+        assert!(valid_id(id_str("")).is_err());
+        assert!(valid_id(id_str("   ")).is_err());
+        assert!(valid_id(Either::B(f64::NAN)).is_err());
+        assert!(valid_id(Either::B(f64::INFINITY)).is_err());
+    }
+
+    /// Asserts the tagged result echoes `id` verbatim.
+    fn assert_id(got: &JsId, want: &str) {
+        match got {
+            Either::A(s) => assert_eq!(s, want),
+            Either::B(n) => panic!("expected string id, got number {n}"),
+        }
+    }
+
+    /// Without `id` the bare shape is returned and cancel is plain `None`
+    /// (JS `null`) — the documented contract.
+    #[test]
+    fn no_id_keeps_the_bare_shape() {
+        assert!(single_value(&None, None).is_none());
+        match single_value(&None, Some("/tmp/a".into())) {
+            Some(Either::A(p)) => assert_eq!(p, "/tmp/a"),
+            _ => panic!("expected bare path"),
+        }
+        assert!(multi_value(&None, None).is_none());
+        match multi_value(&None, Some(vec!["/tmp/a".into()])) {
+            Some(Either::A(ps)) => assert_eq!(ps, vec!["/tmp/a"]),
+            _ => panic!("expected bare paths"),
+        }
+    }
+
+    /// With `id` the tagged shape is returned on *every* outcome — including
+    /// cancel, where the path is `None` (JS `null`) but the id is still echoed,
+    /// so a request/response bridge can close each request exactly once.
+    #[test]
+    fn with_id_echoes_id_even_on_cancel() {
+        let id = Some(id_str("task-1"));
+
+        match single_value(&id, None) {
+            Some(Either::B(r)) => {
+                assert_id(&r.id, "task-1");
+                assert_eq!(r.path, None);
+            }
+            _ => panic!("expected tagged result on cancel"),
+        }
+        match single_value(&id, Some("/tmp/a".into())) {
+            Some(Either::B(r)) => {
+                assert_id(&r.id, "task-1");
+                assert_eq!(r.path, Some("/tmp/a".into()));
+            }
+            _ => panic!("expected tagged result"),
+        }
+        match multi_value(&id, None) {
+            Some(Either::B(r)) => {
+                assert_id(&r.id, "task-1");
+                assert_eq!(r.paths, None);
+            }
+            _ => panic!("expected tagged result on cancel"),
+        }
+        match multi_value(&id, Some(vec!["/tmp/a".into(), "/tmp/b".into()])) {
+            Some(Either::B(r)) => assert_eq!(r.paths.unwrap().len(), 2),
+            _ => panic!("expected tagged result"),
+        }
+    }
+
+    /// Number ids keep their JS type across the round trip (`42` in, `42`
+    /// out — not `"42"`), so `===` matching works either way.
+    #[test]
+    fn numeric_id_round_trips_as_a_number() {
+        let id = Some(Either::B(42.0));
+        match single_value(&id, Some("/tmp/a".into())) {
+            Some(Either::B(r)) => match r.id {
+                Either::B(n) => assert_eq!(n, 42.0),
+                Either::A(s) => panic!("expected number id, got string {s}"),
+            },
+            _ => panic!("expected tagged result"),
+        }
     }
 }
