@@ -322,6 +322,14 @@ fn run_dialog(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
     #[cfg(target_os = "windows")]
     let _topmost = win_topmost::TopmostGuard::new();
 
+    // Linux/BSD: same problem, different mechanism. The dialog window belongs
+    // to the portal backend (`xdg-portal`) or a D-Bus-activated chooser
+    // helper (deepin/UOS dde-file-dialog) — not to this process — so there is
+    // no HWND-style handle; the guard instead sets `_NET_WM_STATE_ABOVE` on
+    // it via the X server. See `x11_topmost`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _topmost = x11_topmost::TopmostGuard::new();
+
     install_capture_logger();
     CAPTURE.with(|buf| buf.borrow_mut().clear());
     let paths = catch_unwind(AssertUnwindSafe(|| build_dialog(kind, &cfg)));
@@ -665,6 +673,477 @@ mod macos_teardown {
             let started = Instant::now();
             finish_dialog();
             assert!(started.elapsed() < Duration::from_millis(200));
+        }
+    }
+}
+
+// ---------------------------------------------------- linux/BSD: topmost --
+
+/// Linux/BSD: the dialog window does not belong to this process — with the
+/// `xdg-portal` backend it is rendered by `xdg-desktop-portal-<de>` (GNOME,
+/// KDE), or by a D-Bus-activated standalone helper outside any process tree
+/// (deepin/UOS `dde-file-dialog`), or it belongs to the spawned zenity child.
+/// Without a parent window to attach to, all of these tend to pop up *behind*
+/// other windows. While a dialog is open, this guard polls the X server for
+/// the dialog window — by owning pid, or by being a `_NET_WM_WINDOW_TYPE_
+/// DIALOG` window created after the guard started — and sends EWMH
+/// `_NET_WM_STATE_ABOVE` / `_NET_ACTIVE_WINDOW` client messages: the same
+/// always-on-top behavior as the Windows `HWND_TOPMOST` guard. On stop it
+/// removes the state again from the windows it pinned.
+///
+/// Limitations, all by design of the platforms involved:
+///
+/// * **Wayland** has no client-side "always on top" — the compositor decides
+///   stacking. Wayland-native dialog windows are invisible to X clients, so
+///   the guard simply finds nothing and becomes a no-op; there the portal
+///   dialog is normally activated by the compositor anyway.
+/// * On machines without an X server (or libxcb) the connection fails and the
+///   guard stays inert — never a panic, the dialog is unaffected.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_topmost {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use x11rb::connection::Connection;
+    use x11rb::cookie::Cookie;
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
+        ConnectionExt, EventMask, MapState, PropMode, Window,
+    };
+    // `change_property8` lives on this narrower trait; import unnamed to
+    // avoid clashing with the xproto `ConnectionExt`.
+    use x11rb::wrapper::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::x11_utils::TryParse;
+
+    const POLL: Duration = Duration::from_millis(50);
+
+    /// Completes a cookie request, flattening the two error layers (request
+    /// enqueueing + reply fetching) into one `Option`.
+    fn request_reply<T: TryParse>(cookie: Cookie<'_, RustConnection, T>) -> Option<T> {
+        cookie.reply().ok()
+    }
+
+    /// A connected X server (missing on Wayland-only / headless machines).
+    struct X11Ctx {
+        conn: RustConnection,
+        root: Window,
+        net_wm_state: Atom,
+        net_wm_state_above: Atom,
+        net_active_window: Atom,
+        net_wm_pid: Atom,
+        net_wm_window_type: Atom,
+        net_wm_window_type_dialog: Atom,
+        net_client_list: Atom,
+    }
+
+    impl X11Ctx {
+        /// `Err` when there is no usable X server — the guard stays inert.
+        /// The message names the reason (`DISPLAY` missing, libxcb absent,
+        /// …), surfaced via the `NFD_DEBUG` log.
+        fn connect() -> Result<Self, String> {
+            let (conn, screen) = RustConnection::connect(None)
+                .map_err(|e| format!("X connection failed: {e}"))?;
+            let root = conn.setup().roots[screen].root;
+            let net_wm_state = intern(&conn, "_NET_WM_STATE")
+                .ok_or("interning _NET_WM_STATE failed")?;
+            Ok(Self {
+                net_wm_state_above: intern(&conn, "_NET_WM_STATE_ABOVE")
+                    .ok_or("interning _NET_WM_STATE_ABOVE failed")?,
+                net_active_window: intern(&conn, "_NET_ACTIVE_WINDOW")
+                    .ok_or("interning _NET_ACTIVE_WINDOW failed")?,
+                net_wm_pid: intern(&conn, "_NET_WM_PID")
+                    .ok_or("interning _NET_WM_PID failed")?,
+                net_wm_window_type: intern(&conn, "_NET_WM_WINDOW_TYPE")
+                    .ok_or("interning _NET_WM_WINDOW_TYPE failed")?,
+                net_wm_window_type_dialog: intern(&conn, "_NET_WM_WINDOW_TYPE_DIALOG")
+                    .ok_or("interning _NET_WM_WINDOW_TYPE_DIALOG failed")?,
+                net_client_list: intern(&conn, "_NET_CLIENT_LIST")
+                    .ok_or("interning _NET_CLIENT_LIST failed")?,
+                root,
+                net_wm_state,
+                conn,
+            })
+        }
+    }
+
+    fn intern(conn: &RustConnection, name: &str) -> Option<Atom> {
+        let cookie = conn.intern_atom(false, name.as_bytes()).ok()?;
+        Some(cookie.reply().ok()?.atom)
+    }
+
+    /// Every PID that may own the dialog window: the xdg-desktop-portal
+    /// backends render the portal chooser, and the zenity fallback is spawned
+    /// as a direct child of this process. Re-evaluated each poll so dialogs
+    /// from portals started later are still covered.
+    fn dialog_owner_pids() -> HashSet<u32> {
+        let self_pid = std::process::id();
+        let mut pids = HashSet::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return pids;
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let argv0 = cmdline.split('\0').next().unwrap_or("");
+            let base = argv0.rsplit('/').next().unwrap_or("");
+            // `xdg-desktop-portal-…` matches the backends that render the
+            // chooser (gtk/gnome/kde/…); the exact daemon name lacks the `-`.
+            if base.starts_with("xdg-desktop-portal-") || ppid(pid) == Some(self_pid) {
+                pids.insert(pid);
+            }
+        }
+        pids
+    }
+
+    fn ppid(pid: u32) -> Option<u32> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("PPid:") {
+                return rest.trim().parse().ok();
+            }
+        }
+        None
+    }
+
+    /// Does the window's `_NET_WM_WINDOW_TYPE` contain `DIALOG`?
+    fn window_type_is_dialog(ctx: &X11Ctx, window: Window) -> bool {
+        ctx.conn
+            .get_property(false, window, ctx.net_wm_window_type, AtomEnum::ATOM, 0, 8)
+            .ok()
+            .and_then(request_reply)
+            .and_then(|reply| reply.value32().map(|v| v.collect::<Vec<_>>()))
+            .map(|atoms| atoms.contains(&ctx.net_wm_window_type_dialog))
+            .unwrap_or(false)
+    }
+
+    /// EWMH `_NET_CLIENT_LIST` on the root: every managed top-level client
+    /// window in stacking order. This is reparenting-proof — compositing WMs
+    /// (kwin, mutter) put client windows inside their frame windows, so
+    /// `query_tree(root)` does not list them — and it is what `xprop -root
+    /// _NET_CLIENT_LIST` shows.
+    fn client_list(ctx: &X11Ctx) -> Option<Vec<u32>> {
+        let reply = ctx
+            .conn
+            .get_property(
+                false,
+                ctx.root,
+                ctx.net_client_list,
+                AtomEnum::WINDOW,
+                0,
+                4096,
+            )
+            .ok()
+            .and_then(request_reply)?;
+        reply.value32().map(|v| v.collect())
+    }
+
+    /// Viewable client windows belonging to the dialog, matched by either
+    /// rule:
+    ///
+    /// * `_NET_WM_PID` in `owners` — where the portal renders the chooser
+    ///   in-process (GNOME/KDE) or zenity is spawned as our child;
+    /// * window type contains `_NET_WM_WINDOW_TYPE_DIALOG` and the window
+    ///   appeared after the guard started (`baseline`) — where the chooser is
+    ///   a D-Bus-activated standalone helper. deepin/UOS `dde-file-dialog`, e.g.,
+    ///   is parented to systemd (its own pid is reachable through no process
+    ///   tree), but it creates a fresh DIALOG-typed window per invocation.
+    ///
+    /// The baseline exclusion keeps the type rule from pinning pre-existing
+    /// windows of other applications.
+    fn dialog_windows(
+        ctx: &X11Ctx,
+        owners: &HashSet<u32>,
+        baseline: &HashSet<u32>,
+        debug: bool,
+    ) -> Vec<u32> {
+        let Some(clients) = client_list(ctx) else {
+            if debug {
+                eprintln!("[nfd-topmost] _NET_CLIENT_LIST unreadable");
+            }
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for window in clients {
+            if baseline.contains(&window) {
+                continue;
+            }
+            let Some(attrs) = ctx
+                .conn
+                .get_window_attributes(window)
+                .ok()
+                .and_then(request_reply)
+            else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let owner_pid = ctx
+                .conn
+                .get_property(false, window, ctx.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(request_reply)
+                .and_then(|pid| pid.value32().and_then(|mut v| v.next()))
+                .unwrap_or(0);
+            let is_dialog = window_type_is_dialog(ctx, window);
+            if debug {
+                eprintln!(
+                    "[nfd-topmost] candidate {window:#x}: pid={owner_pid} dialog_type={is_dialog} pid_match={}",
+                    owners.contains(&owner_pid),
+                );
+            }
+            if owners.contains(&owner_pid) || is_dialog {
+                found.push(window);
+            }
+        }
+        found
+    }
+
+    /// Sends `data` as a client message for `target` to the root window, as
+    /// EWMH requires.
+    fn send_root_message(ctx: &X11Ctx, target: Window, type_: Atom, data: [u32; 5]) {
+        let event = ClientMessageEvent::new(32, target, type_, ClientMessageData::from(data));
+        let _ = ctx.conn.send_event(
+            false,
+            ctx.root,
+            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+            event,
+        );
+    }
+
+    /// EWMH-standard timestamp: change a probe property on the root window
+    /// and read the time from the resulting PropertyNotify event. Some window
+    /// managers ignore `_NET_ACTIVE_WINDOW` carrying `CurrentTime` (0).
+    fn x_timestamp(ctx: &X11Ctx) -> Option<u32> {
+        let probe = intern(&ctx.conn, "NFD_TOPMOST_TIMESTAMP")?;
+        ctx.conn
+            .change_window_attributes(
+                ctx.root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .ok()?
+            .check()
+            .ok()?;
+        ctx.conn
+            .change_property8(PropMode::REPLACE, ctx.root, probe, AtomEnum::STRING, b"nfd")
+            .ok()?
+            .check()
+            .ok()?;
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut timestamp = None;
+        while timestamp.is_none() && Instant::now() < deadline {
+            match ctx.conn.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::PropertyNotify(e)))
+                    if e.window == ctx.root && e.atom == probe =>
+                {
+                    timestamp = Some(e.time);
+                }
+                _ => std::thread::sleep(POLL),
+            }
+        }
+
+        let _ = ctx.conn.delete_property(ctx.root, probe);
+        let _ = ctx
+            .conn
+            .change_window_attributes(ctx.root, &ChangeWindowAttributesAux::new());
+        timestamp
+    }
+
+    /// While alive, keeps the portal/zenity dialog window(s) topmost on X11.
+    pub struct TopmostGuard {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TopmostGuard {
+        pub fn new() -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let thread = std::thread::Builder::new()
+                .name("nfd-topmost-x11".into())
+                .spawn(move || {
+                    let debug = std::env::var_os("NFD_DEBUG").is_some();
+                    let ctx = match X11Ctx::connect() {
+                        Ok(ctx) => ctx,
+                        Err(reason) => {
+                            if debug {
+                                eprintln!("[nfd-topmost] inert: {reason}");
+                            }
+                            return;
+                        }
+                    };
+                    if debug {
+                        eprintln!("[nfd-topmost] connected (root={:#x})", ctx.root);
+                    }
+                    // Windows visible before the dialog opened belong to
+                    // whatever the user already had on screen — only windows
+                    // appearing after this point are dialog candidates.
+                    let baseline: HashSet<u32> = match client_list(&ctx) {
+                        Some(clients) => {
+                            if debug {
+                                eprintln!(
+                                    "[nfd-topmost] baseline: {} managed client windows",
+                                    clients.len()
+                                );
+                            }
+                            clients.into_iter().collect()
+                        }
+                        None => {
+                            if debug {
+                                eprintln!("[nfd-topmost] baseline _NET_CLIENT_LIST unreadable");
+                            }
+                            HashSet::new()
+                        }
+                    };
+                    let timestamp = x_timestamp(&ctx).unwrap_or(0);
+                    if debug {
+                        eprintln!("[nfd-topmost] timestamp={timestamp}, entering poll loop");
+                    }
+                    let mut activated = HashSet::new();
+                    let mut raised = Vec::new();
+                    while !flag.load(Ordering::Relaxed) {
+                        let owners = dialog_owner_pids();
+                        for window in dialog_windows(&ctx, &owners, &baseline, debug) {
+                            // _NET_WM_STATE ADD: data[0]=_ADD, data[1]=ABOVE,
+                            // data[2]=0, data[3]=source (1 = application).
+                            send_root_message(
+                                &ctx,
+                                window,
+                                ctx.net_wm_state,
+                                [1, ctx.net_wm_state_above, 0, 1, 0],
+                            );
+                            if activated.insert(window) {
+                                if debug {
+                                    eprintln!("[nfd-topmost] pinning window {window:#x}");
+                                }
+                                // _NET_ACTIVE_WINDOW: data[0]=source, data[1]
+                                // = timestamp, data[2]=target window.
+                                send_root_message(
+                                    &ctx,
+                                    window,
+                                    ctx.net_active_window,
+                                    [1, timestamp, window, 0, 0],
+                                );
+                                raised.push(window);
+                            }
+                        }
+                        let _ = ctx.conn.flush();
+                        std::thread::sleep(POLL);
+                    }
+                    // Stop requested: un-pin what we pinned. Windows already
+                    // destroyed by their owner make this a harmless no-op.
+                    for window in &raised {
+                        send_root_message(
+                            &ctx,
+                            *window,
+                            ctx.net_wm_state,
+                            [0, ctx.net_wm_state_above, 0, 1, 0], // 0 = remove
+                        );
+                    }
+                    let _ = ctx.conn.flush();
+                })
+                .ok();
+            Self { stop, thread }
+        }
+    }
+
+    impl Default for TopmostGuard {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for TopmostGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Live E2E check of the EWMH wire format: creates a plain top-level
+        /// window, sends the add-`_NET_WM_STATE_ABOVE` client message through
+        /// `send_root_message`, and requires the window manager to reflect
+        /// the state in the window's `_NET_WM_STATE` property. Skips when no
+        /// X server is reachable (headless CI / Wayland-only machines).
+        #[test]
+        fn ewmh_above_state_is_applied_by_the_wm() {
+            use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+
+            let Ok(ctx) = X11Ctx::connect() else {
+                return; // no X server — nothing to verify here
+            };
+            let white = ctx.conn.setup().roots[0].white_pixel;
+            let window = ctx.conn.generate_id().unwrap();
+            ctx.conn
+                .create_window(
+                    0, // CopyFromParent depth
+                    window,
+                    ctx.root,
+                    0,
+                    0,
+                    200,
+                    100,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0, // CopyFromParent visual
+                    &CreateWindowAux::new().background_pixel(white),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn.map_window(window).unwrap().check().unwrap();
+            ctx.conn.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(300)); // let it map
+
+            send_root_message(
+                &ctx,
+                window,
+                ctx.net_wm_state,
+                [1, ctx.net_wm_state_above, 0, 1, 0],
+            );
+            ctx.conn.flush().unwrap();
+
+            let state = intern(&ctx.conn, "_NET_WM_STATE").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut above = false;
+            while Instant::now() < deadline {
+                let atoms = ctx
+                    .conn
+                    .get_property(false, window, state, AtomEnum::ATOM, 0, 16)
+                    .ok()
+                    .and_then(request_reply)
+                    .and_then(|reply| reply.value32().map(|v| v.collect::<Vec<_>>()))
+                    .unwrap_or_default();
+                if atoms.contains(&ctx.net_wm_state_above) {
+                    above = true;
+                    break;
+                }
+                std::thread::sleep(POLL);
+            }
+            let _ = ctx
+                .conn
+                .destroy_window(window)
+                .unwrap()
+                .check();
+
+            assert!(
+                above,
+                "window manager did not apply _NET_WM_STATE_ABOVE within 3s"
+            );
         }
     }
 }

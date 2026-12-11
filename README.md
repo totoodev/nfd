@@ -182,13 +182,20 @@ send({ ...msg, result: r }); // r.id === msg.id,直接回传即可
 Windows 上对话框打开期间会被持续置顶(相当于 macOS 的面板层级):
 Node/Bun 进程没有前台窗口,不置顶的话对话框经常弹在其他窗口后面。
 
+Linux(X11 会话)同样持续置顶:对话框窗口不属于本进程(portal 渲染,或
+deepin/UOS 等桌面由 D-Bus 激活的独立对话框进程渲染),打开期间 guard 会给
+它设置 EWMH `_NET_WM_STATE_ABOVE` 并尝试激活,关闭时撤除。设置
+`NFD_DEBUG=1` 可在 stderr 看到 guard 的连接/匹配/置顶日志。Wayland 会话
+没有客户端置顶 API(协议层面禁止),由合成器决定层级,guard 自动为空操作;
+portal 对话框在 Wayland 下通常由合成器主动置于前台。
+
 ## 平台实现
 
 | 平台 | 后端 | 备注 |
 | --- | --- | --- |
 | Windows | Win32 `IFileDialog` 通用对话框(COM) | **对话框强制置顶**(`HWND_TOPMOST`),不会弹在其他窗口后面 |
 | macOS | AppKit `NSOpenPanel` / `NSSavePanel` | 主线程运行(见上);面板固定在最顶层 |
-| Linux | XDG Desktop Portal(D-Bus) | 无 portal 时自动降级 zenity;纯 Rust 依赖,**预编译产物不依赖 GTK** |
+| Linux | XDG Desktop Portal(D-Bus) | X11 会话**对话框强制置顶**(`_NET_WM_STATE_ABOVE`);无 portal 时自动降级 zenity;纯 Rust 依赖,**预编译产物不依赖 GTK** |
 
 ## Linux 运行要求
 

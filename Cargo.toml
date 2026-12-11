@@ -30,6 +30,13 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 # .node needs libwayland installed. rfd only touches Wayland window
 # identifiers for `set_parent`, which this addon never calls.
 wayland-client = { version = "0.31", features = ["dlopen"] }
+# The X11 topmost guard (see `x11_topmost` in src/lib.rs): while a dialog is
+# open it sets `_NET_WM_STATE_ABOVE` on the dialog window, which belongs to the
+# portal backend or the zenity child — not to this process. `dl-libxcb` dlopens
+# libxcb at runtime, so neither the CI build nor the loaded .node needs libxcb
+# installed. On Wayland sessions the guard finds no X window for the dialog
+# (Wayland native windows are invisible to X clients) and degrades to a no-op.
+x11rb = { version = "0.13", default-features = false, features = ["dl-libxcb"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Same 0.59 line rfd itself uses, for the topmost-dialog helper (see
