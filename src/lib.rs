@@ -386,11 +386,14 @@ mod win_topmost {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::Foundation::{BOOL, FALSE, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
     };
 
     /// Window class shared by the legacy common dialogs (`GetOpenFileName`)
@@ -399,9 +402,61 @@ mod win_topmost {
 
     const POLL: Duration = Duration::from_millis(50);
 
+    /// How long after the dialog first appears we keep (re-)acquiring the
+    /// foreground. The first attempts can legitimately fail — the dialog
+    /// window is still materializing, and the foreground app (e.g. the
+    /// browser that triggered us) may take focus right back. Afterwards we
+    /// stop stealing focus and only re-assert the topmost z-order.
+    const ACTIVATE_GRACE: Duration = Duration::from_secs(2);
+
     struct Ctx {
         found: bool,
         activate: bool,
+    }
+
+    /// Returns whether `hwnd` is a dialog-class window of this process.
+    unsafe fn is_our_dialog(hwnd: HWND) -> bool {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return false;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            n > 0 && String::from_utf16_lossy(&class[..n as usize]) == DIALOG_CLASS
+        }
+    }
+
+    /// Brings `dialog` to the foreground, working around Windows's foreground
+    /// lock: a process without a foreground window (ours — the dialog is
+    /// typically triggered from a web app calling into Node) is normally
+    /// denied `SetForegroundWindow`, leaving the dialog unfocused behind the
+    /// browser so users believe nothing opened. Attaching this thread to the
+    /// current foreground thread's input queue makes Windows treat the call
+    /// as if it came from the foreground app. Returns whether the dialog (or
+    /// a sibling dialog) now owns the foreground.
+    unsafe fn force_foreground(dialog: HWND) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == dialog {
+                return true;
+            }
+            // Concurrent dialogs: don't steal focus from a sibling dialog.
+            if !fg.is_null() && is_our_dialog(fg) {
+                return true;
+            }
+            let fg_thread = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+            let this_thread = GetCurrentThreadId();
+            let attached = fg_thread != 0
+                && fg_thread != this_thread
+                && AttachThreadInput(this_thread, fg_thread, TRUE) != 0;
+            let ok = SetForegroundWindow(dialog) != 0;
+            if attached {
+                AttachThreadInput(this_thread, fg_thread, FALSE);
+            }
+            ok
+        }
     }
 
     /// Raises every visible dialog-class window of this process (in Z-order);
@@ -412,24 +467,27 @@ mod win_topmost {
             if IsWindowVisible(hwnd) == 0 {
                 return TRUE;
             }
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() {
+            if !is_our_dialog(hwnd) {
                 return TRUE;
             }
-            let mut class = [0u16; 64];
-            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-            if n <= 0 || String::from_utf16_lossy(&class[..n as usize]) != DIALOG_CLASS {
-                return TRUE;
+            if IsIconic(hwnd) != 0 {
+                // A minimized dialog is the worst case: it sits in the
+                // taskbar and the user has no idea it is waiting for input.
+                ShowWindow(hwnd, SW_RESTORE);
             }
-            let flags =
-                SWP_NOMOVE | SWP_NOSIZE | if ctx.activate { 0 } else { SWP_NOACTIVATE };
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
             if ctx.activate {
-                // Best effort — the Windows foreground lock may deny this;
-                // the topmost positioning above is what keeps the dialog
-                // visible regardless.
-                SetForegroundWindow(hwnd);
+                // Best effort — if `force_foreground` is denied anyway, the
+                // topmost positioning above keeps the dialog visible.
+                force_foreground(hwnd);
             }
             ctx.found = true;
         }
@@ -459,13 +517,19 @@ mod win_topmost {
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
-                // Activate (focus) only on the first sighting; afterwards just
-                // re-assert the topmost position so a later topmost window
-                // cannot cover the dialog.
-                let mut activated = false;
+                // Keep acquiring the foreground for a short grace period
+                // after the dialog first appears: the first attempts can
+                // fail while the dialog is materializing, and the app the
+                // user was working in may take focus right back. After the
+                // grace period only the topmost z-order is re-asserted.
+                let mut first_seen: Option<std::time::Instant> = None;
                 while !flag.load(Ordering::Relaxed) {
-                    if raise(!activated) {
-                        activated = true;
+                    let activate = match first_seen {
+                        None => true,
+                        Some(t) => t.elapsed() < ACTIVATE_GRACE,
+                    };
+                    if raise(activate) && first_seen.is_none() {
+                        first_seen = Some(std::time::Instant::now());
                     }
                     std::thread::sleep(POLL);
                 }
