@@ -8,6 +8,8 @@
 //   * cancel via Escape — resolves to `null` (not an empty array)
 //   * `id` correlation — replies echo the id (`{ id, path }` / `{ id, paths }`),
 //     including on cancel where `path` / `paths` is `null`
+//   * `alwaysOnTop` — the dialog window carries `_NET_WM_STATE_ABOVE` while
+//     open (default), and stays unpinned with `alwaysOnTop: false`
 //   * `title` reaches the dialog layer
 //   * the JS event loop keeps ticking while a dialog is open (Linux)
 //   * backend failure (no D-Bus) rejects with a reason instead of `null`
@@ -54,10 +56,14 @@ writeFileSync(join(multi, "x2.txt"), "x2\n");
 const x = (args) => execFileSync("xdotool", args, { encoding: "utf8" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Top-level window ids currently known to the X server. */
-function topLevelIds() {
-  const out = execFileSync("xwininfo", ["-root", "-children"], { encoding: "utf8" });
-  return new Set([...out.matchAll(/^\s+(0x[0-9a-f]+)\s/gm)].map((m) => m[1]));
+/** Managed client windows from EWMH `_NET_CLIENT_LIST` (reparenting-proof:
+ *  KWin puts clients inside frame windows, so `xwininfo -root -children`
+ *  lists the frames and unmanaged shadow/helper windows, not the dialogs —
+ *  driving those yields windows with no WM_CLASS and no EWMH properties). */
+function clientListIds() {
+  const res = spawnSync("xprop", ["-root", "_NET_CLIENT_LIST"], { encoding: "utf8" });
+  if (res.status !== 0) return new Set();
+  return new Set([...res.stdout.matchAll(/0x[0-9a-f]+/g)].map((m) => m[0]));
 }
 
 /** `xwininfo -id` output, or null when the window is already gone. */
@@ -75,13 +81,13 @@ function winClass(id) {
  * The dialog window itself. On DDE the visible window is created by the
  * `dde-file-dialog` service (WM_CLASS contains "file-dialog") while
  * xdg-desktop-portal-dde only keeps an unmapped handle window carrying the
- * title — so we diff against the pre-call snapshot and take the new
- * viewable window that is not a KWin frame.
+ * title — so we diff `_NET_CLIENT_LIST` against the pre-call snapshot and
+ * take the new viewable window that is not a KWin frame.
  */
 async function waitDialog(before, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    for (const id of topLevelIds()) {
+    for (const id of clientListIds()) {
       if (before.has(id)) continue;
       const info = winInfo(id);
       if (!info || !/Map State: IsViewable/.test(info)) continue;
@@ -162,7 +168,7 @@ async function scenario(name, fn) {
 
 /** Open a dialog and hand the window id to `drive`; awaits the settled promise. */
 async function drive(promiseFactory, drive) {
-  const before = topLevelIds();
+  const before = clientListIds();
   const promise = promiseFactory();
   const id = await waitDialog(before);
   let value;
@@ -385,6 +391,37 @@ async function main() {
       }
     );
     assert.equal(got, null);
+  });
+
+  // --- alwaysOnTop: the guard pins the dialog above other windows (X11) ---
+
+  await scenario("alwaysOnTop-default-pins", async () => {
+    const got = await drive(
+      () => pickFile({ title: "nfd-e2e alwaysOnTop on", defaultPath: single }),
+      async (id, promise) => {
+        focus(id);
+        await sleep(1500); // the guard polls every 50ms — give it time to pin
+        const state = spawnSync("xprop", ["-id", id, "_NET_WM_STATE"], { encoding: "utf8" }).stdout;
+        assert.match(state, /_NET_WM_STATE_ABOVE/, `dialog should be pinned ABOVE: ${state}`);
+        pressKeys("Escape");
+        return promise;
+      }
+    );
+    assert.equal(got, null);
+  });
+
+  await scenario("alwaysOnTop-false-skips-pin", async () => {
+    await drive(
+      () => pickFile({ title: "nfd-e2e alwaysOnTop off", defaultPath: single, alwaysOnTop: false }),
+      async (id, promise) => {
+        focus(id);
+        await sleep(1500); // same settle time as the pin case — any ABOVE is real
+        const state = spawnSync("xprop", ["-id", id, "_NET_WM_STATE"], { encoding: "utf8" }).stdout;
+        assert.doesNotMatch(state, /_NET_WM_STATE_ABOVE/, `dialog must not be pinned: ${state}`);
+        pressKeys("Escape");
+        return promise;
+      }
+    );
   });
 
   await scenario("backend-failure-rejects", async () => {

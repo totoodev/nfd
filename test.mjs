@@ -47,4 +47,11 @@ assert.throws(() => pickFile({ id: true }), /String|f64|none of these types|Expe
 assert.throws(() => pickFile({ id: {} }), /String|f64|none of these types|Expect value/i);
 console.log("invalid correlation ids are rejected synchronously OK");
 
+// --- alwaysOnTop: a boolean toggle (default true); wrong JS types are
+// rejected by the binding layer itself, before any dialog opens ---
+assert.throws(() => pickFile({ alwaysOnTop: "yes" }), /bool/i);
+assert.throws(() => pickFiles({ alwaysOnTop: 1 }), /bool/i);
+assert.throws(() => saveFile({ alwaysOnTop: {}, defaultName: "a.txt" }), /bool/i);
+console.log("alwaysOnTop type validation OK");
+
 console.log("all smoke tests passed");

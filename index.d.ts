@@ -31,6 +31,14 @@ export interface DialogOptions {
    * or retype it if you need the tagged shape in TypeScript.
    */
   id?: string | number
+  /**
+   * Keep the dialog above other windows while it is open. Defaults to
+   * `true`: Node/Bun own no foreground window, so without it the dialog
+   * tends to pop up *behind* the app that triggered it. Pass `false` to
+   * let the platform decide stacking. Ignored on macOS, where the modal
+   * panel is always topmost by design of AppKit.
+   */
+  alwaysOnTop?: boolean
 }
 
 /** A file type filter shown in the dialog's format dropdown. */
@@ -89,6 +97,11 @@ export interface SaveDialogOptions {
    * `DialogOptions.id`.
    */
   id?: string | number
+  /**
+   * Keep the dialog above other windows while it is open — see
+   * `DialogOptions.alwaysOnTop`.
+   */
+  alwaysOnTop?: boolean
 }
 
 /**

@@ -114,6 +114,11 @@ interface DialogOptions {
    * 传了它,结果就是 `{ id, path }` / `{ id, paths }` —— 详见「关联 id」。
    */
   id?: string | number;
+  /**
+   * 打开期间是否强制置于其他窗口之上,默认 `true`。
+   * 传 `false` 交给系统决定堆叠;macOS 无效果(模态面板天然置顶)。
+   */
+  alwaysOnTop?: boolean;
 }
 
 interface SaveDialogOptions extends DialogOptions {
@@ -130,6 +135,9 @@ interface SaveDialogOptions extends DialogOptions {
   `"*"` 表示所有文件。
 - 非法选项(空 `name`、空扩展名、空白路径等)**同步抛出** `Error`,
   在打开对话框之前失败,方便尽早暴露调用错误。
+- `alwaysOnTop` 默认 `true`,对话框打开期间强制置顶(Node/Bun 进程没有
+  前台窗口,不置顶容易弹在其他窗口后面);传 `false` 则交给系统决定。
+  macOS 不受影响——模态面板天然在最顶层。
 - 对话框内部错误(如 macOS 上从 worker 线程调用)使 Promise **reject**。
 
 ## 关联 id
@@ -179,10 +187,11 @@ send({ ...msg, result: r }); // r.id === msg.id,直接回传即可
 并发调用多个对话框是允许的(Windows / Linux 上会并排弹出;macOS 上按
 `resolve` 顺序先后弹出),但交互上建议一次只开一个。
 
-Windows 上对话框打开期间会被持续置顶(相当于 macOS 的面板层级):
-Node/Bun 进程没有前台窗口,不置顶的话对话框经常弹在其他窗口后面。
+Windows 上对话框打开期间会被持续置顶(相当于 macOS 的面板层级;传
+`alwaysOnTop: false` 可关闭):Node/Bun 进程没有前台窗口,不置顶的话
+对话框经常弹在其他窗口后面。
 
-Linux(X11 会话)同样持续置顶:对话框窗口不属于本进程(portal 渲染,或
+Linux(X11 会话)同样持续置顶(`alwaysOnTop: false` 可关闭):对话框窗口不属于本进程(portal 渲染,或
 deepin/UOS 等桌面由 D-Bus 激活的独立对话框进程渲染),打开期间 guard 会给
 它设置 EWMH `_NET_WM_STATE_ABOVE` 并尝试激活,关闭时撤除。设置
 `NFD_DEBUG=1` 可在 stderr 看到 guard 的连接/匹配/置顶日志。Wayland 会话
@@ -193,9 +202,9 @@ portal 对话框在 Wayland 下通常由合成器主动置于前台。
 
 | 平台 | 后端 | 备注 |
 | --- | --- | --- |
-| Windows | Win32 `IFileDialog` 通用对话框(COM) | **对话框强制置顶**(`HWND_TOPMOST`),不会弹在其他窗口后面 |
-| macOS | AppKit `NSOpenPanel` / `NSSavePanel` | 主线程运行(见上);面板固定在最顶层 |
-| Linux | XDG Desktop Portal(D-Bus) | X11 会话**对话框强制置顶**(`_NET_WM_STATE_ABOVE`);无 portal 时自动降级 zenity;纯 Rust 依赖,**预编译产物不依赖 GTK** |
+| Windows | Win32 `IFileDialog` 通用对话框(COM) | **对话框强制置顶**(`HWND_TOPMOST`),不会弹在其他窗口后面;`alwaysOnTop: false` 可关闭 |
+| macOS | AppKit `NSOpenPanel` / `NSSavePanel` | 主线程运行(见上);面板固定在最顶层(不受 `alwaysOnTop` 影响) |
+| Linux | XDG Desktop Portal(D-Bus) | X11 会话**对话框强制置顶**(`_NET_WM_STATE_ABOVE`,`alwaysOnTop: false` 可关闭);无 portal 时自动降级 zenity;纯 Rust 依赖,**预编译产物不依赖 GTK** |
 
 ## Linux 运行要求
 

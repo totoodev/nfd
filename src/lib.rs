@@ -74,6 +74,12 @@ pub struct DialogOptions {
     /// with `id` optional resolves to the bare `string | null` overload — cast
     /// or retype it if you need the tagged shape in TypeScript.
     pub id: Option<Either<String, f64>>,
+    /// Keep the dialog above other windows while it is open. Defaults to
+    /// `true`: Node/Bun own no foreground window, so without it the dialog
+    /// tends to pop up *behind* the app that triggered it. Pass `false` to
+    /// let the platform decide stacking. Ignored on macOS, where the modal
+    /// panel is always topmost by design of AppKit.
+    pub alwaysOnTop: Option<bool>,
 }
 
 /// Options for `saveFile`.
@@ -90,6 +96,9 @@ pub struct SaveDialogOptions {
     /// Caller-defined correlation id, echoed back with the result — see
     /// `DialogOptions.id`.
     pub id: Option<Either<String, f64>>,
+    /// Keep the dialog above other windows while it is open — see
+    /// `DialogOptions.alwaysOnTop`.
+    pub alwaysOnTop: Option<bool>,
 }
 
 /// Result of a single-path dialog (`pickFolder` / `pickFile` / `saveFile`)
@@ -140,6 +149,11 @@ pub struct Config {
     filters: Vec<(String, Vec<String>)>,
     /// Caller-defined correlation id, echoed back with the result.
     id: Option<JsId>,
+    /// Keep the dialog above other windows (`DialogOptions.alwaysOnTop`,
+    /// default `true`). Only consulted on Windows / Linux — the macOS modal
+    /// panel is always topmost by design of AppKit.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    always_on_top: bool,
 }
 
 fn non_empty(value: &str, field: &str) -> Result<String> {
@@ -180,6 +194,7 @@ fn build_config(
     default_name: Option<String>,
     filters: Option<Vec<FileFilter>>,
     id: Option<JsId>,
+    always_on_top: Option<bool>,
 ) -> Result<Config> {
     let title = title.map(|t| non_empty(&t, "title")).transpose()?;
     let default_path = default_path
@@ -218,6 +233,7 @@ fn build_config(
         default_name,
         filters: normalized,
         id,
+        always_on_top: always_on_top.unwrap_or(true),
     })
 }
 
@@ -318,17 +334,24 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// carries the panic message.
 fn run_dialog(kind: Kind, cfg: Config) -> Result<Option<Vec<String>>> {
     // Windows: without this the dialog pops up *behind* other windows,
-    // because our process owns no foreground window.
+    // because our process owns no foreground window. Only when the caller
+    // wants it — `alwaysOnTop: false` opts out and lets the platform decide
+    // stacking.
     #[cfg(target_os = "windows")]
-    let _topmost = win_topmost::TopmostGuard::new();
+    let _topmost = cfg
+        .always_on_top
+        .then(win_topmost::TopmostGuard::new);
 
     // Linux/BSD: same problem, different mechanism. The dialog window belongs
     // to the portal backend (`xdg-portal`) or a D-Bus-activated chooser
     // helper (deepin/UOS dde-file-dialog) — not to this process — so there is
     // no HWND-style handle; the guard instead sets `_NET_WM_STATE_ABOVE` on
-    // it via the X server. See `x11_topmost`.
+    // it via the X server. See `x11_topmost`. Again skipped when the caller
+    // passes `alwaysOnTop: false`.
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _topmost = x11_topmost::TopmostGuard::new();
+    let _topmost = cfg
+        .always_on_top
+        .then(x11_topmost::TopmostGuard::new);
 
     install_capture_logger();
     CAPTURE.with(|buf| buf.borrow_mut().clear());
@@ -1310,16 +1333,23 @@ pub fn pick_files(options: Option<DialogOptions>) -> Result<AsyncTask<DialogTask
 )]
 pub fn save_file(options: Option<SaveDialogOptions>) -> Result<AsyncTask<DialogTask<String>>> {
     let cfg = match options {
-        Some(o) => build_config(o.title, o.defaultPath, o.defaultName, o.filters, o.id)?,
-        None => build_config(None, None, None, None, None)?,
+        Some(o) => build_config(
+            o.title,
+            o.defaultPath,
+            o.defaultName,
+            o.filters,
+            o.id,
+            o.alwaysOnTop,
+        )?,
+        None => build_config(None, None, None, None, None, None)?,
     };
     Ok(AsyncTask::new(DialogTask::new(Kind::SaveFile, cfg)))
 }
 
 fn config_from(options: Option<DialogOptions>) -> Result<Config> {
     match options {
-        Some(o) => build_config(o.title, o.defaultPath, None, o.filters, o.id),
-        None => build_config(None, None, None, None, None),
+        Some(o) => build_config(o.title, o.defaultPath, None, o.filters, o.id, o.alwaysOnTop),
+        None => build_config(None, None, None, None, None, None),
     }
 }
 
@@ -1367,6 +1397,17 @@ mod tests {
         assert!(valid_id(id_str("   ")).is_err());
         assert!(valid_id(Either::B(f64::NAN)).is_err());
         assert!(valid_id(Either::B(f64::INFINITY)).is_err());
+    }
+
+    /// `alwaysOnTop` defaults to on; an explicit `false` is honored.
+    #[test]
+    fn always_on_top_defaults_to_true() {
+        let cfg = build_config(None, None, None, None, None, None).unwrap();
+        assert!(cfg.always_on_top);
+        let cfg = build_config(None, None, None, None, None, Some(true)).unwrap();
+        assert!(cfg.always_on_top);
+        let cfg = build_config(None, None, None, None, None, Some(false)).unwrap();
+        assert!(!cfg.always_on_top);
     }
 
     /// Asserts the tagged result echoes `id` verbatim.
