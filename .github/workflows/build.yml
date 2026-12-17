@@ -66,6 +66,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # .cargo/config.toml reroutes crates.io to rsproxy.cn — that mirror is
+      # only for the author's local machine (TLS handshake behind a local
+      # proxy) and regularly 504s / stalls on GitHub-hosted runners, which
+      # caused random per-platform build failures. CI uses crates.io directly.
+      - name: Drop local crates mirror override
+        run: rm -f .cargo/config.toml
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
