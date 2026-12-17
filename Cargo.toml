@@ -38,6 +38,12 @@ wayland-client = { version = "0.31", features = ["dlopen"] }
 # (Wayland native windows are invisible to X clients) and degrades to a no-op.
 x11rb = { version = "0.13", default-features = false, features = ["dl-libxcb"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# System-language detection for the file dialogs (see `macos_locale` in
+# src/lib.rs). rfd's macOS backend already pulls this crate in, so the
+# dependency is free.
+objc2-core-foundation = "0.3"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # Same 0.59 line rfd itself uses, for the topmost-dialog helper (see
 # `win_topmost` in src/lib.rs).

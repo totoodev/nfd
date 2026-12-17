@@ -206,6 +206,10 @@ fn build_config(
         .transpose()?;
     let id = id.map(valid_id).transpose()?;
 
+    // macOS: make the panel use the system's language (see `macos_locale`).
+    #[cfg(target_os = "macos")]
+    macos_locale::install_system_language();
+
     let mut normalized = Vec::new();
     for filter in filters.unwrap_or_default() {
         let name = non_empty(&filter.name, "filters[].name")?;
@@ -578,6 +582,173 @@ mod win_topmost {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+}
+
+// ---------------------------------------------------- macos: panel language --
+
+/// macOS only: makes the file dialog use the system's display language.
+///
+/// `NSOpenPanel` / `NSSavePanel` localize their buttons ("Open", "Cancel",
+/// "Search", …) from the *main bundle's* available localizations. Node and
+/// Bun are bare executables with no `.app` bundle and no `Info.plist`, so
+/// the main bundle has no localizations at all and AppKit falls back to
+/// English — even when the system language is Simplified Chinese (or any
+/// other). The fix is to tell the bundle which localizations to offer: the
+/// system's preferred languages (`CFLocaleCopyPreferredLanguages`, i.e. the
+/// "Preferred Languages" list from System Settings → General → Language &
+/// Region) are injected into the main bundle's `CFBundleLocalizations`,
+/// after which AppKit picks the best match and shows the localized panel.
+///
+/// The injection runs at most once per process (before the first dialog) and
+/// is a no-op when the host already declares its own localizations — a real
+/// `.app` bundle that ships `zh-Hans.lproj` etc. is left untouched.
+#[cfg(target_os = "macos")]
+mod macos_locale {
+    use std::sync::Once;
+
+    use objc2_core_foundation::{
+        CFPreferencesCopyAppValue, CFArray, CFBundle, CFMutableDictionary, CFRetained, CFString,
+        CFType, kCFPreferencesAnyApplication,
+    };
+
+    static INSTALL: Once = Once::new();
+
+    pub fn install_system_language() {
+        INSTALL.call_once(|| {
+            // Never panic across the napi boundary: an unexpected CFType in
+            // the info dictionary would abort the whole host process.
+            let _ = std::panic::catch_unwind(set_localizations);
+        });
+    }
+
+    /// Reads `AppleLanguages` (the per-process override, absent unless the
+    /// host sets it) and falls back to the system's preferred languages.
+    /// Each entry is a BCP 47 tag like `"zh-Hans-CN"` / `"en-US"`.
+    fn preferred_languages() -> Vec<String> {
+        // `CFPreferencesCopyAppValue` consults the `AppleLanguages` override
+        // first (`defaults write <host> AppleLanguages …`), matching what
+        // AppKit would use for a bundled app.
+        let langs = apple_languages()
+            .or_else(system_preferred_languages)
+            .unwrap_or_default();
+        // AppKit matches against canonical identifiers; drop empties and
+        // de-dup so a repeated tag cannot confuse `CFBundle`.
+        let mut out: Vec<String> = Vec::new();
+        for lang in langs {
+            let lang = lang.trim();
+            if lang.is_empty() || out.iter().any(|e| e == lang) {
+                continue;
+            }
+            out.push(lang.to_string());
+        }
+        out
+    }
+
+    /// `AppleLanguages` via CFPreferences, as a list of tags.
+    fn apple_languages() -> Option<Vec<String>> {
+        let key = CFString::from_str("AppleLanguages");
+        // Resolves the current user + host automatically. `kCFPreferences
+        // AnyApplication` is an extern static, hence the `unsafe`.
+        let app_id = unsafe { kCFPreferencesAnyApplication };
+        let value = CFPreferencesCopyAppValue(&key, app_id);
+        let value = value?;
+        let array = value.downcast_ref::<CFArray>()?;
+        Some(strings_in(array))
+    }
+
+    /// `CFLocaleCopyPreferredLanguages()` — the system's "Preferred
+    /// Languages" list, which is what a bundled app would use.
+    fn system_preferred_languages() -> Option<Vec<String>> {
+        let array = objc2_core_foundation::CFLocale::preferred_languages()?;
+        Some(strings_in(&array))
+    }
+
+    /// Collects a `CFArray` of `CFString` values as Rust `String`s. The
+    /// array is untyped (`CFArray<Opaque>`), so elements are read through
+    /// the raw `value_at_index` accessor and downcast to `CFString`.
+    fn strings_in(array: &CFArray) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in 0..array.count() {
+            let item = unsafe { array.value_at_index(i) };
+            if item.is_null() {
+                continue;
+            }
+            // SAFETY: `item` is a live CoreFoundation object owned by the
+            // array; borrowing it as `&CFType` for the downcast is valid for
+            // the duration of this call.
+            let cf = unsafe { &*(item as *const CFType) };
+            if let Some(s) = cf.downcast_ref::<CFString>() {
+                out.push(s.to_string());
+            }
+        }
+        out
+    }
+
+    /// Writes the detected languages into the main bundle's
+    /// `CFBundleLocalizations`, so AppKit localizes the panel accordingly.
+    fn set_localizations() {
+        let langs = preferred_languages();
+        if langs.is_empty() {
+            return; // nothing detected — leave the bundle alone
+        }
+        let Some(bundle) = CFBundle::main_bundle() else {
+            return; // no main bundle at all — nothing AppKit reads
+        };
+        let key = CFString::from_str("CFBundleLocalizations");
+        // Already declared by the host (a real .app bundle): do not override.
+        if bundle.value_for_info_dictionary_key(Some(&key)).is_some() {
+            return;
+        }
+        let Some(info) = bundle.info_dictionary() else {
+            return;
+        };
+        let values: Vec<CFRetained<CFString>> =
+            langs.iter().map(|l| CFString::from_str(l)).collect();
+        let refs: Vec<&CFString> = values.iter().map(|s| s.as_ref()).collect();
+        let array = CFArray::from_objects(&refs);
+        // `info` is the live `CFBundle` info dictionary, so the write is
+        // visible to AppKit immediately. `CFBundleGetInfoDictionary` returns
+        // the mutable dictionary behind the bundle, but is typed as the
+        // immutable `CFDictionary<Opaque, Opaque>`; cast to the mutable
+        // variant to use the safe-ish typed setter.
+        let dict = unsafe {
+            &*(info.as_opaque() as *const _ as *const objc2_core_foundation::CFMutableDictionary)
+        };
+        unsafe {
+            CFMutableDictionary::set_value(
+                Some(dict),
+                &*key as *const _ as *const _,
+                &*array as *const _ as *const _,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The detection must return the system's preferred languages —
+        /// `zh-Hans-CN` on a Simplified Chinese machine — and never panic.
+        #[test]
+        fn detects_preferred_languages() {
+            let langs = preferred_languages();
+            // A macOS system always has at least one preferred language;
+            // the exact value depends on the machine, so only assert shape.
+            assert!(!langs.is_empty(), "expected at least one preferred language");
+            for lang in &langs {
+                assert!(!lang.trim().is_empty(), "language tags must be non-empty");
+            }
+        }
+
+        /// `install_system_language` must be idempotent and panic-free,
+        /// even when called repeatedly (as happens across dialogs).
+        #[test]
+        fn install_is_idempotent() {
+            install_system_language();
+            install_system_language();
+            install_system_language();
         }
     }
 }
