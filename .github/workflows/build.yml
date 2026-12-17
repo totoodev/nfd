@@ -72,6 +72,7 @@ jobs:
       # caused random per-platform build failures. CI uses crates.io directly.
       - name: Drop local crates mirror override
         run: rm -f .cargo/config.toml
+        shell: bash
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
